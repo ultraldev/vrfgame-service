@@ -1,0 +1,1 @@
+CREATE INDEX "payment_webhook_event_processing_claimed_idx" ON "payment_webhook_event" USING btree ("processing_status","claimed_at");

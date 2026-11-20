@@ -1,0 +1,2 @@
+ALTER TABLE "risk_event" DROP CONSTRAINT "risk_event_type_check";--> statement-breakpoint
+ALTER TABLE "risk_event" ADD CONSTRAINT "risk_event_type_check" CHECK ("risk_event"."type" in ('bet_rejected', 'chargeback_debt', 'admin_adjustment', 'multi_account', 'collusion', 'bonus_abuse'));

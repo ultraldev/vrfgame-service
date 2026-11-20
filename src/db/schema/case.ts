@@ -19,6 +19,7 @@ export interface CrateRevisionItem {
   id: string
   imageUrl: string | null
   name: string
+  /** Decimal amount is frozen as an integer string in minor units. */
   payout: string
   rarity: string
   slug: string
@@ -137,6 +138,7 @@ export const caseOpen = pgTable(
   'case_open',
   {
     amount: bigint('amount', { mode: 'bigint' }).notNull(),
+    battleId: text('battle_id'),
     clientSeed: text('client_seed').notNull(),
     crateId: text('crate_id')
       .notNull()
@@ -154,9 +156,7 @@ export const caseOpen = pgTable(
     revisionId: text('revision_id')
       .notNull()
       .references(() => crateRevision.id),
-    seedId: text('seed_id')
-      .notNull()
-      .references(() => caseFairnessSeed.id),
+    seedId: text('seed_id').references(() => caseFairnessSeed.id),
     status: text('status').notNull(),
     userId: text('user_id')
       .notNull()
@@ -179,10 +179,16 @@ export const caseOpen = pgTable(
       table.id,
     ),
     index('case_open_crate_created_idx').on(table.crateId, table.createdAt),
+    index('case_open_currency_status_created_idx').on(
+      table.currency,
+      table.status,
+      table.createdAt,
+    ),
     index('case_open_wallet_id_idx').on(table.walletId),
     index('case_open_currency_idx').on(table.currency),
     index('case_open_revision_id_idx').on(table.revisionId),
     index('case_open_seed_id_idx').on(table.seedId),
+    index('case_open_battle_id_idx').on(table.battleId),
   ],
 )
 
@@ -192,6 +198,8 @@ export const crateRelations = relations(crate, ({ many, one }) => ({
     references: [crateRevision.id],
   }),
   opens: many(caseOpen),
+  prices: many(cratePrice, { relationName: 'crate_prices' }),
+  revisions: many(crateRevision, { relationName: 'crate_revisions' }),
 }))
 
 export const cratePriceRelations = relations(cratePrice, ({ one }) => ({

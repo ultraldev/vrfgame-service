@@ -3,6 +3,7 @@ import {
   bigint,
   boolean,
   check,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -118,6 +119,18 @@ export const cryptoRoute = pgTable(
 export const paymentWebhookEvent = pgTable(
   'payment_webhook_event',
   {
+    /**
+     * Number of times a worker claimed this event. Claiming after a stale
+     * worker is bounded so a permanently failing callback cannot spin forever.
+     */
+    attemptCount: integer('attempt_count').default(0).notNull(),
+    /**
+     * Owner token set by the worker that currently processes the row. Every
+     * completion write is guarded by it, so a worker that lost its claim cannot
+     * overwrite the status of the worker that took over.
+     */
+    claimToken: text('claim_token'),
+    claimedAt: timestamp('claimed_at'),
     dedupeKey: text('dedupe_key').notNull(),
     eventType: text('event_type').notNull(),
     id: text('id').primaryKey(),
@@ -134,6 +147,10 @@ export const paymentWebhookEvent = pgTable(
     signatureValid: boolean('signature_valid').notNull(),
   },
   (table) => [
+    // A provider callback is identified by its event type, its status and the
+    // provider-side reference. Repeating the same triple is a duplicate; a new
+    // status for the same reference is a legitimate follow-up callback, so the
+    // dedupe key — not the bare provider reference — is the uniqueness target.
     uniqueIndex('payment_webhook_event_provider_dedupe_idx').on(
       table.providerId,
       table.dedupeKey,
@@ -145,6 +162,12 @@ export const paymentWebhookEvent = pgTable(
     index('payment_webhook_event_provider_received_idx').on(
       table.providerId,
       table.receivedAt,
+    ),
+    // Stale reclaim scans rows by claim age, and the runtime reports stuck
+    // callbacks through this column.
+    index('payment_webhook_event_processing_claimed_idx').on(
+      table.processingStatus,
+      table.claimedAt,
     ),
     check(
       'payment_webhook_event_type_check',
@@ -235,6 +258,11 @@ export const cryptoDeposit = pgTable(
     index('crypto_deposit_ledger_transaction_idx').on(
       table.ledgerTransactionId,
     ),
+    foreignKey({
+      columns: [table.walletId, table.currencyCode],
+      foreignColumns: [wallet.id, wallet.currency],
+      name: 'crypto_deposit_wallet_currency_fk',
+    }),
     check(
       'crypto_deposit_status_check',
       sql`${table.status} in ('creating', 'pending', 'processing', 'succeeded', 'failed', 'expired')`,
@@ -295,6 +323,7 @@ export const cryptoWithdrawal = pgTable(
       .references(() => cryptoRoute.id),
     settledAt: timestamp('settled_at'),
     status: text('status').notNull(),
+    submitAttempts: integer('submit_attempts').notNull().default(0),
     submittedAt: timestamp('submitted_at'),
     symbol: text('symbol').notNull(),
     toAddress: text('to_address').notNull(),
@@ -306,9 +335,13 @@ export const cryptoWithdrawal = pgTable(
     userId: text('user_id')
       .notNull()
       .references(() => user.id, { onDelete: 'cascade' }),
+    // Financial records must outlive the wallet they were funded from: deleting
+    // the wallet alone may not erase a withdrawal audit trail. `no action`
+    // still allows a user deletion, which removes the withdrawal through its
+    // own `user_id` cascade in the same statement.
     walletId: text('wallet_id')
       .notNull()
-      .references(() => wallet.id, { onDelete: 'cascade' }),
+      .references(() => wallet.id, { onDelete: 'no action' }),
   },
   (table) => [
     uniqueIndex('crypto_withdrawal_user_idempotency_idx').on(
@@ -329,11 +362,20 @@ export const cryptoWithdrawal = pgTable(
     ),
     index('crypto_withdrawal_currency_idx').on(table.currencyCode),
     index('crypto_withdrawal_wallet_idx').on(table.walletId),
+    foreignKey({
+      columns: [table.walletId, table.currencyCode],
+      foreignColumns: [wallet.id, wallet.currency],
+      name: 'crypto_withdrawal_wallet_currency_fk',
+    }),
     check(
       'crypto_withdrawal_status_check',
       sql`${table.status} in ('pending_review', 'queued', 'submitting', 'submit_unconfirmed', 'processing', 'pending_approval', 'succeeded', 'failed', 'cancelled')`,
     ),
     check('crypto_withdrawal_amount_check', sql`${table.amount} > 0`),
+    check(
+      'crypto_withdrawal_submit_attempts_check',
+      sql`${table.submitAttempts} >= 0`,
+    ),
     check(
       'crypto_withdrawal_fee_check',
       sql`${table.fee} >= 0 and ${table.fee} <= ${table.amount} and ${table.quotedFee} >= 0 and ${table.quotedFee} <= ${table.amount} and ${table.platformFee} >= 0 and ${table.providerFee} >= 0`,
@@ -509,6 +551,11 @@ export const fiatOrder = pgTable(
     index('fiat_order_user_created_idx').on(table.userId, table.createdAt),
     index('fiat_order_status_created_idx').on(table.status, table.createdAt),
     index('fiat_order_original_idx').on(table.originalOrderId),
+    foreignKey({
+      columns: [table.walletId, table.currencyCode],
+      foreignColumns: [wallet.id, wallet.currency],
+      name: 'fiat_order_wallet_currency_fk',
+    }),
     check(
       'fiat_order_type_check',
       sql`${table.type} in ('deposit', 'payout', 'refund')`,

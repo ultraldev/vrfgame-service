@@ -65,6 +65,13 @@ export const raffleRound = pgTable(
     createdAt: timestamp('created_at').defaultNow().notNull(),
     earlyWindowSec: integer('early_window_sec').notNull(),
     endsAt: timestamp('ends_at').notNull(),
+    /**
+     * Provably-fair mapping version used to draw this round; see
+     * `game_bet.fairness_algorithm_version`. Defaults to 1 for existing rounds.
+     */
+    fairnessAlgorithmVersion: integer('fairness_algorithm_version')
+      .default(1)
+      .notNull(),
     giftCapBps: integer('gift_cap_bps').notNull(),
     id: text('id').primaryKey(),
     payoutAmount: bigint('payout_amount', { mode: 'bigint' }).notNull(),
@@ -153,6 +160,11 @@ export const raffleEntry = pgTable(
       table.lastNumber,
     ),
     index('raffle_entry_user_created_idx').on(table.userId, table.createdAt),
+    index('raffle_entry_currency_refunded_created_idx').on(
+      table.currency,
+      table.refunded,
+      table.createdAt,
+    ),
     index('raffle_entry_round_user_idx').on(table.roundId, table.userId),
     check('raffle_entry_amount_check', sql`${table.amount} > 0`),
     check('raffle_entry_shares_check', sql`${table.shareCount} > 0`),

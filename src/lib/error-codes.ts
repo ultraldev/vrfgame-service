@@ -8,6 +8,8 @@ export const PUBLIC_ERROR_CODES = [
   'weekly_bet_cap',
   'daily_loss_cap',
   'weekly_loss_cap',
+  'daily_deposit_cap',
+  'daily_withdraw_cap',
   'withdraw_wagering',
 ] as const
 

@@ -2,11 +2,12 @@ import { eq } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
+import { badRequest, serviceUnavailable } from '@/lib/domain-errors'
 
 export async function currency(db: Db, requested?: string) {
   const code = requested?.trim().toUpperCase()
   if (requested !== undefined && !code) {
-    throw Object.assign(new Error('Currency is required'), { statusCode: 400 })
+    throw badRequest('Currency is required')
   }
 
   const row = code
@@ -19,10 +20,9 @@ export async function currency(db: Db, requested?: string) {
       })
 
   if (!row) {
-    throw Object.assign(
-      new Error(code ? `Unsupported currency: ${code}` : 'No active currency'),
-      { statusCode: code ? 400 : 503 },
-    )
+    throw code
+      ? badRequest(`Unsupported currency: ${code}`)
+      : serviceUnavailable('No active currency')
   }
 
   return row

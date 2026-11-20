@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: vrfgame_service_test
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d vrfgame_service_test" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Check formatting and lint
+        run: pnpm check
+
+      - name: Test with coverage
+        env:
+          BETTER_AUTH_SECRET: ci-test-secret-0123456789abcdef0123456789abcdef
+          BETTER_AUTH_URL: http://localhost:8000
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/vrfgame_service_test
+          REDIS_URL: redis://localhost:6379
+          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/vrfgame_service_test
+          TRUSTED_ORIGINS: http://localhost:3000
+        run: pnpm test:coverage
+
+      - name: Build
+        env:
+          BETTER_AUTH_SECRET: ci-build-secret-0123456789abcdef0123456789abcdef
+          BETTER_AUTH_URL: http://localhost:8000
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/vrfgame_service_test
+          REDIS_URL: redis://localhost:6379
+          TRUSTED_ORIGINS: http://localhost:3000
+        run: pnpm build

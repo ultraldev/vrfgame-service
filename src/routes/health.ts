@@ -1,16 +1,12 @@
 import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
-import { Failure, Health, Ready } from '@/lib/schemas'
+import { Health, Ready } from '@/lib/schemas'
 
 const HEALTH = '/healthz'
 const READY = '/readyz'
 
-function health(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function health(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
@@ -20,7 +16,6 @@ function health(
       operationId: 'health',
       response: {
         200: Health,
-        500: Failure,
       },
     },
     url: HEALTH,
@@ -51,13 +46,15 @@ function health(
       operationId: 'ready',
       response: {
         200: Ready,
-        500: Failure,
+        // Readiness is a health report: a failing instance returns the same
+        // per-dependency checks as a healthy one so operators can see which
+        // dependency is down. This is deliberately not the generic Failure
+        // envelope.
         503: Ready,
       },
     },
     url: READY,
   })
-  done()
 }
 
 export default health

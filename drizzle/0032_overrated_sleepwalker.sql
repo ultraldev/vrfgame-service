@@ -1,0 +1,2 @@
+ALTER TABLE "game_bet" ADD COLUMN "fairness_algorithm_version" integer DEFAULT 1 NOT NULL;--> statement-breakpoint
+ALTER TABLE "raffle_round" ADD COLUMN "fairness_algorithm_version" integer DEFAULT 1 NOT NULL;

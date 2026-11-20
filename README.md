@@ -48,6 +48,7 @@ GET /readyz
 | `pnpm start`            | Start the compiled server             |
 | `pnpm test`             | Run all tests                         |
 | `pnpm test:integration` | Run HTTP integration tests            |
+| `pnpm test:database`    | Run opt-in real PostgreSQL tests      |
 | `pnpm typecheck`        | Run TypeScript checks                 |
 | `pnpm check`            | Check formatting and lint rules       |
 | `pnpm fix`              | Apply safe automatic fixes            |
@@ -71,7 +72,7 @@ pnpm openapi
 
 Environment variables are loaded from `.env.local`, then `.env`, and validated with Zod. See `.env.example` for the available settings.
 
-Tests and development currently do not require a separate test database.
+`pnpm test` does not require PostgreSQL. To run the real-database transaction suite locally, start the `postgres-test` compose service, set `TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5434/vrfgame_service_test`, and run `pnpm test:database`. CI provides the database automatically.
 
 ## Development
 

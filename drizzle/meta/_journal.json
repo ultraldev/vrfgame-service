@@ -141,6 +141,132 @@
       "when": 1794986528564,
       "tag": "0019_bright_taskmaster",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1795159510485,
+      "tag": "0020_cynical_bromley",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1795160690754,
+      "tag": "0021_broad_swarm",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1795248296161,
+      "tag": "0022_cheerful_korg",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1795248794159,
+      "tag": "0023_past_thunderbolt",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1795249004788,
+      "tag": "0024_cynical_cloak",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1795262244050,
+      "tag": "0025_amused_toad_men",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1795263887639,
+      "tag": "0026_dry_songbird",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1795264636337,
+      "tag": "0027_loud_mentallo",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1795338044342,
+      "tag": "0028_polite_luke_cage",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1795340285148,
+      "tag": "0029_overconfident_klaw",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1795340521548,
+      "tag": "0030_confused_puma",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1795404898184,
+      "tag": "0031_white_the_watchers",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1795405362522,
+      "tag": "0032_overrated_sleepwalker",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1795405477806,
+      "tag": "0033_wonderful_carmella_unuscione",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1795577400971,
+      "tag": "0034_daffy_unicorn",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1795578981645,
+      "tag": "0035_mushy_the_captain",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1795589757603,
+      "tag": "0036_tired_iron_patriot",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1795670480925,
+      "tag": "0037_silly_carmella_unuscione",
+      "breakpoints": true
     }
   ]
 }

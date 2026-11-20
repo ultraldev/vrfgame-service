@@ -19,49 +19,24 @@ function parseKey(value: string, id: string) {
   return key
 }
 
-function parseKeyring(config: AppConfig) {
-  if (!config.SEED_ENCRYPTION_KEYS) {
-    return new Map<string, Buffer>()
-  }
-
-  let value: unknown
-  try {
-    value = JSON.parse(config.SEED_ENCRYPTION_KEYS)
-  } catch (error) {
-    throw new Error('SEED_ENCRYPTION_KEYS must be a JSON object', {
-      cause: error,
-    })
-  }
-
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('SEED_ENCRYPTION_KEYS must be a JSON object')
-  }
-
+function parseKeyring(settings: NonNullable<AppConfig['seedEncryption']>) {
   return new Map(
-    Object.entries(value).map(([id, key]) => {
-      if (!id || id.includes(':') || typeof key !== 'string') {
-        throw new Error('SEED_ENCRYPTION_KEYS contains an invalid key entry')
-      }
-      return [id, parseKey(key, id)]
-    }),
+    Object.entries(settings.keys).map(([id, key]) => [id, parseKey(key, id)]),
   )
 }
 
 function createCipher(config: AppConfig): SeedCipher {
-  const keyring = parseKeyring(config)
-  const activeId = config.SEED_ENCRYPTION_ACTIVE_KEY_ID
+  const settings = config.seedEncryption
 
-  if (!activeId) {
-    if (config.NODE_ENV === 'development' || config.NODE_ENV === 'test') {
-      return {
-        decrypt: (value) => value,
-        encrypt: (seed) => seed,
-      }
+  if (!settings) {
+    return {
+      decrypt: (value) => value,
+      encrypt: (seed) => seed,
     }
-
-    throw new Error('Seed encryption key configuration is required')
   }
 
+  const keyring = parseKeyring(settings)
+  const activeId = settings.activeKeyId
   const activeKey = keyring.get(activeId)
   if (!activeKey) {
     throw new Error(`Active seed encryption key not found: ${activeId}`)

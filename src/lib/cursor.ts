@@ -1,5 +1,7 @@
 import * as z from 'zod'
 
+import { badRequest } from '@/lib/domain-errors'
+
 const CURSOR_MAX_LENGTH = 512
 const CURSOR_PATTERN = /^[A-Za-z0-9_-]+$/u
 
@@ -15,9 +17,7 @@ export interface KeysetCursor {
 }
 
 function invalidCursor() {
-  return Object.assign(new Error('Invalid cursor'), {
-    statusCode: 400,
-  })
+  return badRequest('Invalid cursor')
 }
 
 export function encodeCursor(cursor: KeysetCursor) {
@@ -51,5 +51,38 @@ export function decodeCursor(value: string) {
   return {
     createdAt: new Date(parsed.data.createdAt).toISOString(),
     id: parsed.data.id,
+  }
+}
+
+/**
+ * Keyset cursor page helpers. Every list endpoint used to repeat the same
+ * three-line condition + tail computation; keeping it in one place makes the
+ * `(createdAt, id)` ordering contract identical everywhere.
+ */
+export interface CursorPage<T> {
+  items: T[]
+  nextCursor: string | null
+}
+
+/**
+ * Computes the cursor for the next page from a `limit + 1` result set.
+ */
+export function pageFromRows<T extends { createdAt: Date; id: string }>(
+  rows: T[],
+  limit: number,
+): { page: T[]; nextCursor: string | null } {
+  const page = rows.slice(0, limit)
+  if (rows.length <= limit) {
+    return { nextCursor: null, page }
+  }
+  const last = page.at(-1)
+  return {
+    nextCursor: last
+      ? encodeCursor({
+          createdAt: last.createdAt.toISOString(),
+          id: last.id,
+        })
+      : null,
+    page,
   }
 }

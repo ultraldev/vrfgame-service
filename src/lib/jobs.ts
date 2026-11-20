@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import type { FastifyBaseLogger } from 'fastify'
 
@@ -7,6 +8,17 @@ import type { LeaderLock } from './leader'
 
 const DEFAULT_LEADER_RENEW_MS = 2000
 const DEFAULT_LEADER_TTL_SECONDS = 5
+/**
+ * How long shutdown waits for an in-flight job. The leader lease expires a few
+ * seconds later, so waiting forever is worse than aborting: the next instance
+ * would take over while this one is still running the same job.
+ */
+const DEFAULT_STOP_TIMEOUT_MS = 5000
+
+async function timeoutSignal(timeoutMs: number) {
+  await sleep(timeoutMs)
+  return true
+}
 
 export interface BackgroundJob {
   intervalMs: number
@@ -16,7 +28,12 @@ export interface BackgroundJob {
   name: string
   onAcquire?: () => Promise<void> | void
   onLose?: () => Promise<void> | void
-  run: () => Promise<void>
+  /**
+   * Receives an abort signal that fires when shutdown starts. Jobs that loop or
+   * await a provider call should stop cooperatively; the overall shutdown still
+   * has a hard timeout so a job that ignores it cannot block the process.
+   */
+  run: (signal: AbortSignal) => Promise<void>
   runImmediately?: boolean
 }
 
@@ -50,6 +67,8 @@ export class BackgroundJobs {
   private readonly jobs: JobState[]
   private readonly leader: LeaderLock
   private readonly logger: JobLogger
+  private readonly stopTimeoutMs: number
+  private runAbort: AbortController | null = null
   private started = false
 
   constructor(
@@ -57,9 +76,11 @@ export class BackgroundJobs {
     logger: JobLogger,
     jobs: BackgroundJob[],
     instanceId = randomUUID(),
+    options: { stopTimeoutMs?: number } = {},
   ) {
     this.leader = leader
     this.logger = logger
+    this.stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS
     this.instanceId = instanceId
     this.jobs = jobs.map((definition) => ({
       activeRun: null,
@@ -81,6 +102,7 @@ export class BackgroundJobs {
       return
     }
     this.started = true
+    this.runAbort = new AbortController()
     await Promise.all(this.jobs.map((job) => this.startElection(job)))
   }
 
@@ -90,9 +112,27 @@ export class BackgroundJobs {
       job.stopped = true
       BackgroundJobs.clearTimers(job)
     }
-    await Promise.all(
-      this.jobs.flatMap((job) => (job.activeRun ? [job.activeRun] : [])),
+
+    // Ask running jobs to stop, then wait a bounded amount of time. A job that
+    // ignores the signal is logged and left behind instead of preventing the
+    // process from shutting down.
+    this.runAbort?.abort()
+    const active = this.jobs.flatMap((job) =>
+      job.activeRun ? [job.activeRun] : [],
     )
+    if (active.length > 0) {
+      const timedOut = await BackgroundJobs.waitForRuns(
+        active,
+        this.stopTimeoutMs,
+      )
+      if (timedOut) {
+        this.logger.error(
+          { instanceId: this.instanceId, timeoutMs: this.stopTimeoutMs },
+          'Background jobs did not stop before the shutdown timeout',
+        )
+      }
+    }
+    this.runAbort = null
     for (const job of this.jobs) {
       if (!job.leader) {
         continue
@@ -164,11 +204,23 @@ export class BackgroundJobs {
     job.electionInFlight = true
     try {
       if (job.leader) {
-        const renewed = await this.leader.renew(
-          job.definition.leaderKey,
-          this.owner(job.definition),
-          job.definition.leaderTtlSeconds ?? DEFAULT_LEADER_TTL_SECONDS,
-        )
+        let renewed = false
+        try {
+          renewed = await this.leader.renew(
+            job.definition.leaderKey,
+            this.owner(job.definition),
+            job.definition.leaderTtlSeconds ?? DEFAULT_LEADER_TTL_SECONDS,
+          )
+        } catch (error) {
+          this.logger.warn(
+            {
+              err: error,
+              instanceId: this.instanceId,
+              job: job.definition.name,
+            },
+            'Background job leadership renewal failed',
+          )
+        }
         if (renewed) {
           return
         }
@@ -239,6 +291,16 @@ export class BackgroundJobs {
     }
   }
 
+  /** Resolves `true` when the runs did not settle before the timeout. */
+  private static async waitForRuns(
+    runs: Promise<unknown>[],
+    timeoutMs: number,
+  ) {
+    const settled = Promise.allSettled(runs).then(() => false)
+    const timedOut = await Promise.race([settled, timeoutSignal(timeoutMs)])
+    return timedOut
+  }
+
   private static clearRunTimer(job: JobState) {
     if (job.runTimer) {
       clearTimeout(job.runTimer)
@@ -263,9 +325,10 @@ export class BackgroundJobs {
     }
     job.running = true
     job.lastRunAt = new Date()
+    const signal = this.runAbort?.signal ?? new AbortController().signal
     const run = (async () => {
       try {
-        await job.definition.run()
+        await job.definition.run(signal)
         job.lastError = null
         job.lastSuccessAt = new Date()
         this.logger.debug(

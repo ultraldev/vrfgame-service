@@ -3,6 +3,7 @@ import {
   bigint,
   boolean,
   check,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -37,16 +38,16 @@ export const game = pgTable(
     config: jsonb('config'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     id: text('id').primaryKey(),
-    isFeatured: boolean('is_featured').default(false),
-    isHot: boolean('is_hot').default(false),
-    isNew: boolean('is_new').default(false),
+    isFeatured: boolean('is_featured').default(false).notNull(),
+    isHot: boolean('is_hot').default(false).notNull(),
+    isNew: boolean('is_new').default(false).notNull(),
     launchType: text('launch_type').notNull(),
     name: text('name').notNull(),
     providerGameId: text('provider_game_id'),
     providerId: text('provider_id').references(() => gameProvider.id),
     rtp: integer('rtp'),
     slug: text('slug').notNull(),
-    sortOrder: integer('sort_order').default(0),
+    sortOrder: integer('sort_order').default(0).notNull(),
     status: text('status').default('active').notNull(),
     subcategory: text('subcategory'),
     tags: jsonb('tags').$type<string[]>(),
@@ -81,7 +82,7 @@ export const gameAsset = pgTable(
       .references(() => game.id, { onDelete: 'cascade' }),
     id: text('id').primaryKey(),
     locale: text('locale').notNull().default('en'),
-    sortOrder: integer('sort_order').default(0),
+    sortOrder: integer('sort_order').default(0).notNull(),
     type: text('type').notNull(),
     url: text('url').notNull(),
   },
@@ -163,15 +164,20 @@ export const gameRiskLimit = pgTable(
   ],
 )
 
-export interface DiceBetResult {
-  direction: 'over' | 'under'
-  outcomeMatched: boolean
-  roll: number
-  target: number
-  won: boolean
-}
-
-export type GameBetResult = DiceBetResult | Record<string, unknown>
+/**
+ * Shape of `game_bet.result`.
+ *
+ * Each game stores a different payload here (dice stores the roll, mines the
+ * revealed tiles, crash the round id, ...), and the column is opaque to the
+ * database. It used to be declared as `DiceBetResult | Record<string, unknown>`
+ * with a hand-written dice interface that had already drifted from the Zod
+ * schema the dice module actually validates against — so the type claimed one
+ * game's shape while five others were stored in the same column.
+ *
+ * Keeping it opaque is the honest model: writers validate before inserting and
+ * readers validate after selecting, which is what `parseStored` exists for.
+ */
+export type GameBetResult = Record<string, unknown>
 
 export const fairnessSeed = pgTable(
   'game_fairness_seed',
@@ -208,6 +214,20 @@ export const fairnessSeed = pgTable(
   ],
 )
 
+/**
+ * `game_bet.status` values. Mirrors the check constraint below; exported so the
+ * per-game services share one definition instead of each redeclaring the literal
+ * they happen to filter on.
+ */
+export const GAME_BET_STATUSES = [
+  'active',
+  'settled',
+  'cashed_out',
+  'lost',
+  'cancelled',
+] as const
+export type GameBetStatus = (typeof GAME_BET_STATUSES)[number]
+
 export const gameBet = pgTable(
   'game_bet',
   {
@@ -217,6 +237,16 @@ export const gameBet = pgTable(
     currency: text('currency')
       .notNull()
       .references(() => currency.code),
+    /**
+     * Provably-fair mapping version used to settle this bet. Verification must
+     * replay with the recorded version, otherwise a change to the sampling
+     * algorithm would mark every historical bet invalid.
+     *
+     * Defaults to 1 because that is what all existing rows were settled with.
+     */
+    fairnessAlgorithmVersion: integer('fairness_algorithm_version')
+      .default(1)
+      .notNull(),
     gameId: text('game_id')
       .notNull()
       .references(() => game.id),
@@ -246,9 +276,20 @@ export const gameBet = pgTable(
       table.userId,
       table.idempotencyKey,
     ),
+    // Long-running games without a round (mines, hilo) allow exactly one active
+    // bet per user. Crash bets carry a `roundId` and must be unique per round
+    // instead: a player may hold one bet on the running round and another on the
+    // next one, which the previous (round-less) index wrongly rejected.
     uniqueIndex('game_bet_user_game_active_idx')
       .on(table.userId, table.gameId)
-      .where(sql`${table.status} = 'active'`),
+      .where(
+        sql`${table.status} = 'active' and ${table.result} ->> 'roundId' is null`,
+      ),
+    uniqueIndex('game_bet_user_game_round_active_idx')
+      .on(table.userId, table.gameId, sql`(${table.result} ->> 'roundId')`)
+      .where(
+        sql`${table.status} = 'active' and ${table.result} ->> 'roundId' is not null`,
+      ),
     index('game_bet_user_game_created_id_idx').on(
       table.userId,
       table.gameId,
@@ -260,9 +301,25 @@ export const gameBet = pgTable(
       table.createdAt,
       table.id,
     ),
+    index('game_bet_result_round_idx').on(sql`(${table.result} ->> 'roundId')`),
     index('game_bet_seed_id_idx').on(table.seedId),
     index('game_bet_wallet_id_idx').on(table.walletId),
     index('game_bet_currency_idx').on(table.currency),
+    index('game_bet_currency_status_created_idx').on(
+      table.currency,
+      table.status,
+      table.createdAt,
+    ),
+    index('game_bet_user_status_currency_idx').on(
+      table.userId,
+      table.status,
+      table.currency,
+    ),
+    foreignKey({
+      columns: [table.walletId, table.currency],
+      foreignColumns: [wallet.id, wallet.currency],
+      name: 'game_bet_wallet_currency_fk',
+    }),
   ],
 )
 
@@ -291,6 +348,10 @@ export const crashRound = pgTable(
     index('crash_round_phase_started_idx').on(table.phase, table.startedAt),
   ],
 )
+
+export const gameProviderRelations = relations(gameProvider, ({ many }) => ({
+  games: many(game),
+}))
 
 export const gameRelations = relations(game, ({ many, one }) => ({
   assets: many(gameAsset),

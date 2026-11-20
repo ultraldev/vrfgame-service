@@ -1,6 +1,7 @@
 import { relations, sql } from 'drizzle-orm'
 import {
   boolean,
+  check,
   index,
   integer,
   pgSequence,
@@ -21,7 +22,7 @@ export const user = pgTable(
     accountType: text('account_type').default('real').notNull(),
     banExpires: timestamp('ban_expires'),
     banReason: text('ban_reason'),
-    banned: boolean('banned').default(false),
+    banned: boolean('banned').default(false).notNull(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     currency: text('currency'),
     email: text('email').notNull().unique(),
@@ -46,6 +47,18 @@ export const user = pgTable(
   (table) => [
     uniqueIndex('user_uid_idx').on(table.uid),
     index('user_created_at_idx').on(table.createdAt),
+    check(
+      'user_account_type_check',
+      sql`${table.accountType} in ('real', 'demo', 'test')`,
+    ),
+    check(
+      'user_fund_mode_check',
+      sql`${table.fundMode} in ('real', 'virtual')`,
+    ),
+    check(
+      'user_role_check',
+      sql`${table.role} is null or ${table.role} in ('admin', 'user', 'system')`,
+    ),
   ],
 )
 

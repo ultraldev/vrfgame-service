@@ -41,7 +41,9 @@ export function createFastifyOptions(
       disableRequestLogging: true,
     }),
     logger,
-    trustProxy: true,
+    // Do not trust forwarded headers by default; deployments can explicitly
+    // provide a validated proxy configuration via Fastify overrides.
+    trustProxy: config.TRUST_PROXY ?? false,
     ...overrides,
   }
 }

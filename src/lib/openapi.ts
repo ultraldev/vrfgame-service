@@ -1,6 +1,8 @@
 import type { FastifyInstance } from 'fastify'
 import type { OpenAPIV3 } from 'openapi-types'
 
+import { isRecord } from '@/lib/object'
+
 export function openapi(app: FastifyInstance) {
   const document = app.swagger() as OpenAPIV3.Document
   const schemas = document.components?.schemas ?? {}
@@ -13,11 +15,11 @@ export function openapi(app: FastifyInstance) {
       }
       return
     }
-    if (!value || typeof value !== 'object') {
+    if (!isRecord(value)) {
       return
     }
 
-    const record = value as Record<string, unknown>
+    const record = value
     const ref = record.$ref
     if (typeof ref === 'string' && ref.startsWith('#/components/schemas/')) {
       const name = ref.slice('#/components/schemas/'.length)

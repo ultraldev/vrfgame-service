@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{title}}</title>
+  </head>
+  <body
+    style="
+      margin: 0;
+      background: #f5f7fb;
+      color: #171a21;
+      font-family: Arial, sans-serif;
+    "
+  >
+    <table
+      role="presentation"
+      width="100%"
+      cellspacing="0"
+      cellpadding="0"
+      style="padding: 32px 16px"
+    >
+      <tr>
+        <td align="center">
+          <table
+            role="presentation"
+            width="100%"
+            cellspacing="0"
+            cellpadding="0"
+            style="
+              max-width: 560px;
+              background: #ffffff;
+              border-radius: 16px;
+              padding: 32px;
+            "
+          >
+            <tr>
+              <td
+                style="font-size: 22px; font-weight: 700; padding-bottom: 20px"
+              >
+                {{productName}}
+              </td>
+            </tr>
+            <tr>
+              <td
+                style="font-size: 24px; font-weight: 700; padding-bottom: 12px"
+              >
+                {{title}}
+              </td>
+            </tr>
+            <tr>
+              <td
+                style="
+                  font-size: 16px;
+                  line-height: 24px;
+                  color: #4b5563;
+                  padding-bottom: 24px;
+                "
+              >
+                {{> @partial-block}}
+              </td>
+            </tr>
+            <tr>
+              <td
+                style="
+                  font-size: 13px;
+                  line-height: 20px;
+                  color: #6b7280;
+                  padding-top: 24px;
+                "
+              >
+                If you did not request this email, you can ignore it.
+              </td>
+            </tr>
+            <tr>
+              <td
+                style="
+                  font-size: 12px;
+                  line-height: 18px;
+                  color: #9ca3af;
+                  padding-top: 24px;
+                "
+              >
+                &copy; {{year}} {{productName}}
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>

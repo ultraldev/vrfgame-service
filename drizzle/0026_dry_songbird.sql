@@ -1,0 +1,3 @@
+DROP INDEX "game_bet_user_game_active_idx";--> statement-breakpoint
+CREATE UNIQUE INDEX "game_bet_user_game_round_active_idx" ON "game_bet" USING btree ("user_id","game_id",("result" ->> 'roundId')) WHERE "game_bet"."status" = 'active' and "game_bet"."result" ->> 'roundId' is not null;--> statement-breakpoint
+CREATE UNIQUE INDEX "game_bet_user_game_active_idx" ON "game_bet" USING btree ("user_id","game_id") WHERE "game_bet"."status" = 'active' and "game_bet"."result" ->> 'roundId' is null;

@@ -22,6 +22,7 @@ pnpm dev                 # start development server
 pnpm typecheck           # TypeScript check
 pnpm test                # all Vitest tests
 pnpm test:integration    # HTTP tests under test/integration
+pnpm test:database       # opt-in PostgreSQL transaction tests
 pnpm test:watch          # Vitest watch mode
 pnpm check               # formatting and lint check
 pnpm fix                 # safe automatic formatting/lint fixes
@@ -162,7 +163,7 @@ fastify.auth.session(request)
 - Do not put fixture or test-only data in the production seed.
 - Monetary columns use integer/bigint minor units. Do not store money as floating point.
 - Use transactions and explicit locking/version checks for wallet mutations.
-- A separate test database is intentionally not configured yet. Do not add test database setup, fixtures, or real-database suites unless explicitly requested.
+- Real PostgreSQL tests are opt-in under `test/database` and run only when `TEST_DATABASE_URL` is set. `pnpm test` must still pass without a live database; CI starts PostgreSQL 17 and runs these tests with coverage.
 
 ## Money and Currency
 
