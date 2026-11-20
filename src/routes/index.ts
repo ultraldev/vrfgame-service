@@ -11,6 +11,7 @@ import game from '@/modules/game/routes'
 import wheel from '@/modules/game/wheel/routes'
 import lobby from '@/modules/lobby/routes'
 import { registerPaymentRoutes } from '@/modules/payments/routes'
+import promotion from '@/modules/promotion/routes'
 import raffle from '@/modules/raffle/routes'
 import ranking from '@/modules/ranking/routes'
 import risk from '@/modules/risk/routes'
@@ -29,9 +30,10 @@ export async function registerRoutes(app: FastifyInstance) {
   await app.register(plinko)
   await app.register(wheel)
   await app.register(lobby)
-  await registerPaymentRoutes(app)
+  await app.register(promotion)
   await app.register(raffle)
   await app.register(ranking)
   await app.register(risk)
   await app.register(wallet)
+  await registerPaymentRoutes(app)
 }

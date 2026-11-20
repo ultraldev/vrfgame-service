@@ -27,7 +27,7 @@ const OCCUPYING_FIAT_STATUSES = [
   'succeeded',
 ] as const
 
-type QueryDatabase = Db | WalletTransaction
+export type QueryDatabase = Pick<Db, 'query' | 'select'>
 
 export interface WageringGateOptions {
   ratio: number
@@ -264,7 +264,7 @@ function assertWithinCap(
 }
 
 export async function getWageringSummary(
-  db: Db,
+  db: QueryDatabase,
   userId: string,
   currency: string,
   options: WageringGateOptions,

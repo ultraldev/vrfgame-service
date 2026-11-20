@@ -9,6 +9,7 @@ import database from '@/plugins/database'
 import errors from '@/plugins/errors'
 import openapi from '@/plugins/openapi'
 import payments from '@/plugins/payments'
+import promotion from '@/plugins/promotion'
 import raffle from '@/plugins/raffle'
 import ranking from '@/plugins/ranking'
 import redis from '@/plugins/redis'
@@ -32,6 +33,7 @@ export async function registerPlugins(
   await app.register(raffle)
   await app.register(ranking)
   await app.register(payments)
+  await app.register(promotion)
   await app.register(socket)
   await app.register(errors)
   await app.register(request)
