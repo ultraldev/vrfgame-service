@@ -4,6 +4,15 @@ import type Redis from 'ioredis'
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import { errorMessage } from '@/lib/errors'
+import { parseAmount } from '@/lib/money'
+import { creditPromotionGrantInTransaction } from '@/modules/promotion/service'
+import {
+  addPromotionWindow,
+  NEW_USER_CASHBACK_WINDOW_MS,
+  NEW_USER_LEADERBOARD_BONUS,
+  NEW_USER_LEADERBOARD_CURRENCY,
+  NEW_USER_LEADERBOARD_GRANT_TYPE,
+} from '@/modules/promotion/util'
 import { creditInTransaction } from '@/modules/wallet/ledger'
 import { ensureWallet, publishWalletBalance } from '@/modules/wallet/service'
 import { WALLET_REFERENCES } from '@/modules/wallet/util'
@@ -461,6 +470,64 @@ export async function settleDueRankingPeriods(
   return { failed, settled }
 }
 
+function rankingPeriodType(value: string) {
+  if (value === 'daily' || value === 'weekly' || value === 'monthly') {
+    return value
+  }
+  return null
+}
+
+async function grantLeaderboardPromotionBonus(
+  tx: Parameters<Parameters<Db['transaction']>[0]>[0],
+  reward: typeof schema.rankingReward.$inferSelect,
+) {
+  const periodType = rankingPeriodType(reward.periodType)
+  const user = await tx.query.user.findFirst({
+    columns: { createdAt: true },
+    where: eq(schema.user.id, reward.userId),
+  })
+  if (!periodType || !user) {
+    return null
+  }
+  const { to } = periodRange(periodType, reward.bucketDate)
+  if (
+    to < user.createdAt ||
+    to >= addPromotionWindow(user.createdAt, NEW_USER_CASHBACK_WINDOW_MS)
+  ) {
+    return null
+  }
+  const bonusCurrency = await tx.query.currency.findFirst({
+    columns: { decimals: true },
+    where: eq(schema.currency.code, NEW_USER_LEADERBOARD_CURRENCY),
+  })
+  if (!bonusCurrency) {
+    return null
+  }
+  const wallet = await ensureWallet(
+    tx,
+    reward.userId,
+    NEW_USER_LEADERBOARD_CURRENCY,
+  )
+  const referenceId = `${reward.periodType}:${reward.bucketDate}:${reward.rank}`
+  const grant = await creditPromotionGrantInTransaction(tx, {
+    amount: parseAmount(NEW_USER_LEADERBOARD_BONUS, bonusCurrency.decimals),
+    currencyCode: NEW_USER_LEADERBOARD_CURRENCY,
+    grantType: NEW_USER_LEADERBOARD_GRANT_TYPE,
+    grantedAt: new Date(),
+    idempotencyKey: `new-user-leaderboard:${referenceId}`,
+    metadata: {
+      bucketDate: reward.bucketDate,
+      periodType: reward.periodType,
+      rank: reward.rank,
+    },
+    referenceId,
+    referenceType: WALLET_REFERENCES.newUserLeaderboardBonus,
+    userId: reward.userId,
+    walletId: wallet.id,
+  })
+  return grant ? NEW_USER_LEADERBOARD_CURRENCY : null
+}
+
 async function payRankingReward(
   db: Db,
   redis: Pick<Redis, 'publish'>,
@@ -525,14 +592,19 @@ async function payRankingReward(
           eq(schema.rankingReward.rank, locked.rank),
         ),
       )
+    const promotionCurrency = await grantLeaderboardPromotionBonus(tx, locked)
     return {
-      currency: locked.currency,
+      currencies: [locked.currency, promotionCurrency].filter(
+        (currency): currency is string => currency !== null,
+      ),
       userId: locked.userId,
     }
   })
 
   if (result) {
-    await publishWalletBalance(redis, db, result.userId, result.currency)
+    for (const currency of new Set(result.currencies)) {
+      await publishWalletBalance(redis, db, result.userId, currency)
+    }
   }
   return Boolean(result)
 }
