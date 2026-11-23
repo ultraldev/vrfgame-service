@@ -2,10 +2,13 @@ import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
-import { Failure } from '@/lib/schemas'
+import { resourceFailures } from '@/lib/schemas'
 
+import { cashOutHiloBet, guessHiloCard, skipHiloCard } from './actions'
+import { getActiveHiloBet, listHiloBets, verifyHiloBet } from './queries'
 import {
   HiloActiveSeed,
+  HiloActionHeaders,
   HiloBetHeaders,
   HiloBetParams,
   HiloCashOut,
@@ -18,34 +21,12 @@ import {
   HiloStartInput,
   HiloVerification,
 } from './schema'
-import {
-  cashOutHiloBet,
-  getActiveHiloBet,
-  getHiloActiveSeed,
-  guessHiloCard,
-  listHiloBets,
-  rotateHiloSeed,
-  skipHiloCard,
-  startHiloBet,
-  verifyHiloBet,
-} from './service'
+import { getHiloActiveSeed, rotateHiloSeed, startHiloBet } from './service'
 
 const PREFIX = `${API_PREFIX}/games/hilo`
-const failures = {
-  400: Failure,
-  401: Failure,
-  403: Failure,
-  404: Failure,
-  409: Failure,
-  500: Failure,
-  503: Failure,
-}
+const failures = resourceFailures
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
@@ -75,7 +56,7 @@ function routes(
       operationId: 'rotateHiloSeed',
       response: { 201: HiloSeedRotation, ...failures },
     },
-    url: `${PREFIX}/seeds/rotate`,
+    url: `${PREFIX}/seeds/rotations`,
   })
 
   app.route({
@@ -121,11 +102,13 @@ function routes(
         fastify.config,
         user.id,
         request.params.betId,
+        request.headers['idempotency-key'],
       )
     },
     method: 'POST',
     preHandler: fastify.auth.required,
     schema: {
+      headers: HiloActionHeaders,
       operationId: 'skipHiloCard',
       params: HiloBetParams,
       response: { 200: HiloGame, ...failures },
@@ -142,12 +125,14 @@ function routes(
         user.id,
         request.params.betId,
         request.body.direction,
+        request.headers['idempotency-key'],
       )
     },
     method: 'POST',
     preHandler: fastify.auth.required,
     schema: {
       body: HiloGuessInput,
+      headers: HiloActionHeaders,
       operationId: 'guessHiloCard',
       params: HiloBetParams,
       response: { 200: HiloGuessResponse, ...failures },
@@ -163,16 +148,18 @@ function routes(
         fastify.config,
         user.id,
         request.params.betId,
+        request.headers['idempotency-key'],
       )
     },
     method: 'POST',
     preHandler: fastify.auth.required,
     schema: {
+      headers: HiloActionHeaders,
       operationId: 'cashOutHiloBet',
       params: HiloBetParams,
       response: { 200: HiloCashOut, ...failures },
     },
-    url: `${PREFIX}/bets/:betId/cashout`,
+    url: `${PREFIX}/bets/:betId/cashouts`,
   })
 
   app.route({
@@ -183,7 +170,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listHiloBets',
+      operationId: 'getHiloBets',
       querystring: HiloHistoryQuery,
       response: { 200: HiloHistory, ...failures },
     },
@@ -207,10 +194,8 @@ function routes(
       params: HiloBetParams,
       response: { 200: HiloVerification, ...failures },
     },
-    url: `${PREFIX}/bets/:betId/verify`,
+    url: `${PREFIX}/bets/:betId/verification`,
   })
-
-  done()
 }
 
 export default routes

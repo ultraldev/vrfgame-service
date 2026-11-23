@@ -21,6 +21,12 @@ export function combinations(n: number, k: number) {
   return result
 }
 
+/**
+ * Fair multiplier in centi, computed with integer combinatorics. The previous
+ * implementation divided two floats and multiplied by a float house edge, so
+ * the paid multiplier drifted by a centi depending on the platform's float
+ * rounding. Scaling the ratio before dividing keeps it exact.
+ */
 export function calculateMinesMultiplierCenti(
   gridSize: number,
   minesCount: number,
@@ -32,14 +38,14 @@ export function calculateMinesMultiplierCenti(
   }
 
   const safeTiles = gridSize - minesCount
-  const fairMultiplier =
-    combinations(gridSize, revealedSafeCount) /
-    combinations(safeTiles, revealedSafeCount)
-  const adjusted = fairMultiplier * ((10_000 - houseEdgeBps) / 10_000)
-  return Math.min(
-    MINES_MAX_MULTIPLIER_CENTI,
-    Math.max(100, Math.floor(adjusted * 100)),
-  )
+  const total = BigInt(combinations(gridSize, revealedSafeCount))
+  const winning = BigInt(combinations(safeTiles, revealedSafeCount))
+  if (winning === 0n) {
+    return MINES_MAX_MULTIPLIER_CENTI
+  }
+  const rtpBps = BigInt(10_000 - houseEdgeBps)
+  const centi = (total * 100n * rtpBps) / (winning * 10_000n)
+  return Math.min(MINES_MAX_MULTIPLIER_CENTI, Math.max(100, Number(centi)))
 }
 
 export function calculateMinesPayout(amount: bigint, multiplierCenti: number) {
@@ -68,6 +74,7 @@ export function generateMinePositions(
   nonce: number,
   gridSize: number,
   minesCount: number,
+  algorithmVersion?: number,
 ) {
   const indices = Array.from({ length: gridSize }, (_, index) => index)
 
@@ -78,6 +85,7 @@ export function generateMinePositions(
       nonce,
       cursor,
       cursor + 1,
+      algorithmVersion,
     )
     const current = indices[cursor]
     if (current === undefined || indices[swapIndex] === undefined) {

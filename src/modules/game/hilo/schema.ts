@@ -34,9 +34,8 @@ export const HiloBetParams = z.object({
   betId: z.uuid(),
 })
 
-export const HiloBetHeaders = z.object({
-  'idempotency-key': z.string().trim().min(1).max(128),
-})
+export { IdempotencyHeaders as HiloBetHeaders } from '@/lib/schemas'
+export { IdempotencyHeaders as HiloActionHeaders } from '@/lib/schemas'
 
 export const HiloHistoryQuery = z.object({
   cursor: z.string().trim().min(1).max(512).optional(),
@@ -54,6 +53,14 @@ export const HiloRoundSchema = z.object({
   won: z.boolean().optional(),
 })
 
+export const HiloActionMarkerSchema = z.object({
+  key: z.string().min(1).max(128),
+  requestHash: z.string().min(1),
+  type: z.enum(['skip', 'guess', 'cashout']),
+})
+
+export type HiloActionMarker = z.infer<typeof HiloActionMarkerSchema>
+
 export const HiloBetResultSchema = z
   .object({
     cumulativeMultiplierBps: z
@@ -63,6 +70,17 @@ export const HiloBetResultSchema = z
       .max(HILO_MAX_MULTIPLIER_BPS),
     cumulativeMultiplierCenti: z.number().int().min(100),
     currentCard: Card,
+    fairMultiplierBps: z
+      .number()
+      .int()
+      .min(HILO_ONE_BPS)
+      .max(HILO_MAX_MULTIPLIER_BPS)
+      .optional(),
+    lastAction: HiloActionMarkerSchema.optional(),
+    processedActionKeys: z
+      .array(z.string().min(1).max(128))
+      .max(HILO_MAX_ROUNDS + 1)
+      .optional(),
     rounds: z.array(HiloRoundSchema).min(1).max(HILO_MAX_ROUNDS),
   })
   .superRefine((result, context) => {
@@ -76,6 +94,17 @@ export const HiloBetResultSchema = z
         code: 'custom',
         message: 'Current card does not match the final round state',
         path: ['currentCard'],
+      })
+    }
+    if (
+      result.processedActionKeys &&
+      new Set(result.processedActionKeys).size !==
+        result.processedActionKeys.length
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Processed action keys must be unique',
+        path: ['processedActionKeys'],
       })
     }
   })

@@ -1,20 +1,19 @@
 import * as z from 'zod'
 
+import {
+  BaseGameBetInput,
+  createActiveSeedSchema,
+  createRevealedSeedSchema,
+  GameHistoryQuery,
+} from '@/modules/game/shared-schema'
+
 import { PLINKO_DIRECTIONS, PLINKO_RISKS } from './util'
 
 const Rows = z.union([z.literal(8), z.literal(12), z.literal(16)])
 const Risk = z.enum(PLINKO_RISKS)
 const Direction = z.enum(PLINKO_DIRECTIONS)
 
-export const PlinkoBetInput = z.object({
-  amount: z
-    .string()
-    .trim()
-    .min(1)
-    .max(64)
-    .regex(/^\d+(?:\.\d+)?$/u),
-  clientSeed: z.string().trim().min(1).max(128),
-  currency: z.string().trim().min(1).max(16).optional(),
+export const PlinkoBetInput = BaseGameBetInput.extend({
   risk: Risk,
   rows: Rows,
 })
@@ -48,38 +47,19 @@ export const PlinkoBetResultSchema = z
 
 export type PlinkoBetResult = z.infer<typeof PlinkoBetResultSchema>
 
-export const PlinkoBetHeaders = z.object({
-  'idempotency-key': z.string().trim().min(1).max(128),
-})
+export { IdempotencyHeaders as PlinkoBetHeaders } from '@/lib/schemas'
 
-export const PlinkoHistoryQuery = z.object({
-  cursor: z.string().trim().min(1).max(512).optional(),
-  limit: z.coerce.number().int().min(1).max(100).default(20),
-})
+export const PlinkoHistoryQuery = GameHistoryQuery
 
 export type PlinkoHistoryFilters = z.infer<typeof PlinkoHistoryQuery>
 
-export const PlinkoBetParams = z.object({
-  betId: z.uuid(),
-})
+export { GameBetParams as PlinkoBetParams } from '@/modules/game/shared-schema'
 
-const ActiveSeed = z.object({
-  nextNonce: z.number().int().nonnegative(),
-  seedId: z.string(),
-  serverSeedHash: z.string(),
-})
-
-const RevealedSeed = z.object({
-  nonce: z.number().int().nonnegative(),
-  seedId: z.string(),
-  serverSeed: z.string(),
-  serverSeedHash: z.string(),
-})
-
-export const PlinkoActiveSeed = ActiveSeed
+export const PlinkoActiveSeed = createActiveSeedSchema()
+const PlinkoRevealedSeed = createRevealedSeedSchema()
 export const PlinkoSeedRotation = z.object({
-  active: ActiveSeed,
-  revealed: RevealedSeed,
+  active: PlinkoActiveSeed,
+  revealed: PlinkoRevealedSeed,
 })
 
 export const PlinkoBet = z.object({
@@ -125,7 +105,7 @@ export const PlinkoVerification = z.object({
 })
 
 z.globalRegistry.add(PlinkoActiveSeed, { id: 'PlinkoActiveSeed' })
-z.globalRegistry.add(RevealedSeed, { id: 'PlinkoRevealedSeed' })
+z.globalRegistry.add(PlinkoRevealedSeed, { id: 'PlinkoRevealedSeed' })
 z.globalRegistry.add(PlinkoSeedRotation, { id: 'PlinkoSeedRotation' })
 z.globalRegistry.add(PlinkoBet, { id: 'PlinkoBet' })
 z.globalRegistry.add(PlinkoBetList, { id: 'PlinkoBetList' })

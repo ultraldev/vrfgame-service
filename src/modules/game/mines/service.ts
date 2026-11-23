@@ -1,23 +1,26 @@
 import { randomUUID } from 'node:crypto'
 
-import { httpErrors } from '@fastify/sensible'
-import { and, desc, eq, inArray, lt, or, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, lt, or } from 'drizzle-orm'
 import type { SQL } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import type { AppConfig } from '@/lib/config'
 import { currency as findCurrency } from '@/lib/currency'
-import { decodeCursor, encodeCursor } from '@/lib/cursor'
+import { decodeCursor, pageFromRows } from '@/lib/cursor'
+import { badRequest, conflict, notFound } from '@/lib/domain-errors'
+import { advisoryLock, LOCK_KEYS } from '@/lib/locks'
 import { formatAmount, parseAmount } from '@/lib/money'
 import { decryptSeed } from '@/lib/seed-cipher'
+import { parseStored } from '@/lib/stored'
 import {
   assertIdempotentRequest,
   findGameBet,
   hashGameBetRequest,
 } from '@/modules/game/bets'
 import {
-  consumeNonce,
+  consumeNonceInTransaction,
+  FAIRNESS_ALGORITHM_VERSION,
   getOrCreateActiveSeed,
   getSeedById,
   rotateSeed,
@@ -33,7 +36,12 @@ import {
   DEFAULT_GAME_RTP_BPS,
   rtpBpsToHouseEdgeBps,
 } from '@/modules/game/rtp'
-import { formatMultiplierCenti } from '@/modules/game/util'
+import {
+  ACTIVE_BET_STATUS,
+  currencyInTransaction,
+  formatMultiplierCenti,
+  walletInTransaction,
+} from '@/modules/game/util'
 import {
   assertBetAllowedInTransaction,
   recordBetPayoutInTransaction,
@@ -64,7 +72,6 @@ import {
 } from './util'
 
 const MINES_SLUG = 'mines'
-const ACTIVE_STATUS = 'active'
 
 interface MinesStartInput extends MinesStartRequest {
   idempotencyKey: string
@@ -89,29 +96,9 @@ async function requireMinesGame(db: Db) {
     ),
   })
   if (!game) {
-    throw httpErrors.notFound('Mines game not found')
+    throw notFound('Mines game not found')
   }
   return game
-}
-
-async function walletState(tx: WalletTransaction, walletId: string) {
-  const wallet = await tx.query.wallet.findFirst({
-    where: eq(schema.wallet.id, walletId),
-  })
-  if (!wallet) {
-    throw httpErrors.notFound('Wallet not found')
-  }
-  return wallet
-}
-
-async function betCurrency(tx: WalletTransaction, code: string) {
-  const active = await tx.query.currency.findFirst({
-    where: eq(schema.currency.code, code),
-  })
-  if (!active) {
-    throw new Error(`Currency missing for mines bet: ${code}`)
-  }
-  return active
 }
 
 async function startResponse(
@@ -120,7 +107,12 @@ async function startResponse(
   balanceAfter: bigint,
   lockedBalanceAfter: bigint,
 ) {
-  const result = MinesBetResultSchema.parse(bet.result)
+  const result = parseStored(
+    MinesBetResultSchema,
+    bet.result,
+    'game_bet.result',
+    bet.id,
+  )
   const seed = await getSeedById(db, bet.seedId)
   const active = await db.query.currency.findFirst({
     where: eq(schema.currency.code, bet.currency),
@@ -146,9 +138,14 @@ async function startResponse(
 }
 
 async function activeResponse(db: Db, tx: WalletTransaction, bet: GameBetRow) {
-  const result = MinesBetResultSchema.parse(bet.result)
-  const active = await betCurrency(tx, bet.currency)
-  const wallet = await walletState(tx, bet.walletId)
+  const result = parseStored(
+    MinesBetResultSchema,
+    bet.result,
+    'game_bet.result',
+    bet.id,
+  )
+  const active = await currencyInTransaction(tx, bet.currency, 'mines')
+  const wallet = await walletInTransaction(tx, bet.walletId)
   const seed = await getSeedById(db, bet.seedId)
 
   return {
@@ -237,7 +234,7 @@ export async function startMinesBet(
       where: eq(schema.wallet.id, wallet.id),
     })
     if (!currentWallet) {
-      throw httpErrors.notFound('Wallet not found')
+      throw notFound('Wallet not found')
     }
     return startResponse(
       db,
@@ -260,9 +257,7 @@ export async function startMinesBet(
 
   try {
     const settlement = await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`mines:${userId}`}, 0))`,
-      )
+      await advisoryLock(tx, LOCK_KEYS.mines(userId))
 
       const existingInTx = await tx.query.gameBet.findFirst({
         where: and(
@@ -272,7 +267,7 @@ export async function startMinesBet(
       })
       if (existingInTx) {
         assertIdempotentRequest(existingInTx.requestHash, requestHash)
-        const state = await walletState(tx, wallet.id)
+        const state = await walletInTransaction(tx, wallet.id)
         return {
           balanceAfter: state.balance,
           bet: existingInTx,
@@ -285,15 +280,15 @@ export async function startMinesBet(
         where: and(
           eq(schema.gameBet.userId, userId),
           eq(schema.gameBet.gameId, game.id),
-          eq(schema.gameBet.status, ACTIVE_STATUS),
+          eq(schema.gameBet.status, ACTIVE_BET_STATUS),
         ),
       })
       if (activeBet) {
-        throw httpErrors.conflict('You already have an active mines game')
+        throw conflict('You already have an active mines game')
       }
 
       await assertBetAllowedInTransaction(tx, riskContext)
-      const seed = await consumeNonce(tx, config, userId, game.id)
+      const seed = await consumeNonceInTransaction(tx, config, userId, game.id)
       const minePositions = generateMinePositions(
         seed.serverSeed,
         input.clientSeed,
@@ -304,7 +299,7 @@ export async function startMinesBet(
       const betId = randomUUID()
       const locked = await lockInTransaction(tx, {
         amount,
-        idempotencyKey: `${input.idempotencyKey}:lock`,
+        idempotencyKey: `mines:${input.idempotencyKey}:lock`,
         reference: {
           referenceId: betId,
           referenceType: WALLET_REFERENCES.minesBet,
@@ -318,6 +313,7 @@ export async function startMinesBet(
           amount,
           clientSeed: input.clientSeed,
           currency: active.code,
+          fairnessAlgorithmVersion: FAIRNESS_ALGORITHM_VERSION,
           gameId: game.id,
           id: betId,
           idempotencyKey: input.idempotencyKey,
@@ -332,7 +328,7 @@ export async function startMinesBet(
             revealedTiles: [],
           },
           seedId: seed.seedId,
-          status: ACTIVE_STATUS,
+          status: ACTIVE_BET_STATUS,
           userId,
           walletId: wallet.id,
         })
@@ -381,7 +377,7 @@ export async function getActiveMinesBet(db: Db, userId: string) {
       where: and(
         eq(schema.gameBet.userId, userId),
         eq(schema.gameBet.gameId, game.id),
-        eq(schema.gameBet.status, ACTIVE_STATUS),
+        eq(schema.gameBet.status, ACTIVE_BET_STATUS),
       ),
     })
     return bet ? activeResponse(db, tx, bet) : null
@@ -409,16 +405,21 @@ export async function revealMinesTile(
       )
       .for('update')
     if (!bet) {
-      throw httpErrors.notFound('Bet not found')
+      throw notFound('Bet not found')
     }
-    if (bet.status !== ACTIVE_STATUS) {
-      throw httpErrors.badRequest('Game is not active')
+    if (bet.status !== ACTIVE_BET_STATUS) {
+      throw badRequest('Game is not active')
     }
 
-    const result = MinesBetResultSchema.parse(bet.result)
-    const active = await betCurrency(tx, bet.currency)
+    const result = parseStored(
+      MinesBetResultSchema,
+      bet.result,
+      'game_bet.result',
+      bet.id,
+    )
+    const active = await currencyInTransaction(tx, bet.currency, 'mines')
     if (result.revealedTiles.includes(tileIndex)) {
-      const wallet = await walletState(tx, bet.walletId)
+      const wallet = await walletInTransaction(tx, bet.walletId)
       return revealResponse(
         bet,
         result,
@@ -437,7 +438,7 @@ export async function revealMinesTile(
         revealedTiles: [...result.revealedTiles, tileIndex],
       }
       const settled = await settleLockInTransaction(tx, {
-        idempotencyKey: `${bet.idempotencyKey}:settle`,
+        idempotencyKey: `mines:${bet.idempotencyKey}:settle`,
         lockedAmount: bet.amount,
         payout: 0n,
         reference: {
@@ -485,8 +486,20 @@ export async function revealMinesTile(
         calculateMinesPayout(bet.amount, multiplierCenti),
         limits.maxPayout,
       )
+      await recordBetPayoutInTransaction(
+        tx,
+        {
+          amount: bet.amount,
+          currency: bet.currency,
+          game: MINES_SLUG,
+          idempotencyKey: bet.idempotencyKey,
+          userId,
+        },
+        payout,
+        bet.createdAt,
+      )
       const settled = await settleLockInTransaction(tx, {
-        idempotencyKey: `${bet.idempotencyKey}:settle`,
+        idempotencyKey: `mines:${bet.idempotencyKey}:settle`,
         lockedAmount: bet.amount,
         payout,
         reference: {
@@ -503,17 +516,6 @@ export async function revealMinesTile(
       if (!updated || settled.lockedBalanceAfter === null) {
         throw new Error('Failed to settle cleared mines bet')
       }
-      await recordBetPayoutInTransaction(
-        tx,
-        {
-          amount: bet.amount,
-          currency: bet.currency,
-          game: MINES_SLUG,
-          idempotencyKey: bet.idempotencyKey,
-          userId,
-        },
-        payout,
-      )
       return revealResponse(
         updated,
         updatedResult,
@@ -532,7 +534,7 @@ export async function revealMinesTile(
     if (!updated) {
       throw new Error('Failed to update mines bet')
     }
-    const wallet = await walletState(tx, bet.walletId)
+    const wallet = await walletInTransaction(tx, bet.walletId)
     return revealResponse(
       updated,
       updatedResult,
@@ -564,27 +566,42 @@ export async function cashOutMinesBet(
       )
       .for('update')
     if (!bet) {
-      throw httpErrors.notFound('Bet not found')
+      throw notFound('Bet not found')
     }
-    if (bet.status !== ACTIVE_STATUS) {
-      throw httpErrors.badRequest('Game is not active')
+    if (bet.status !== ACTIVE_BET_STATUS) {
+      throw badRequest('Game is not active')
     }
 
-    const result = MinesBetResultSchema.parse(bet.result)
+    const result = parseStored(
+      MinesBetResultSchema,
+      bet.result,
+      'game_bet.result',
+      bet.id,
+    )
     if (result.revealedTiles.length === 0) {
-      throw httpErrors.badRequest(
-        'Reveal at least one safe tile before cashout',
-      )
+      throw badRequest('Reveal at least one safe tile before cashout')
     }
 
-    const active = await betCurrency(tx, bet.currency)
+    const active = await currencyInTransaction(tx, bet.currency, 'mines')
     const limits = await getBetLimits(tx, config, game.id, active)
     const payout = capPayout(
       calculateMinesPayout(bet.amount, result.multiplierCenti),
       limits.maxPayout,
     )
+    await recordBetPayoutInTransaction(
+      tx,
+      {
+        amount: bet.amount,
+        currency: bet.currency,
+        game: MINES_SLUG,
+        idempotencyKey: bet.idempotencyKey,
+        userId,
+      },
+      payout,
+      bet.createdAt,
+    )
     const settled = await settleLockInTransaction(tx, {
-      idempotencyKey: `${bet.idempotencyKey}:settle`,
+      idempotencyKey: `mines:${bet.idempotencyKey}:settle`,
       lockedAmount: bet.amount,
       payout,
       reference: {
@@ -601,18 +618,6 @@ export async function cashOutMinesBet(
     if (!updated || settled.lockedBalanceAfter === null) {
       throw new Error('Failed to cash out mines bet')
     }
-    await recordBetPayoutInTransaction(
-      tx,
-      {
-        amount: bet.amount,
-        currency: bet.currency,
-        game: MINES_SLUG,
-        idempotencyKey: bet.idempotencyKey,
-        userId,
-      },
-      payout,
-    )
-
     return {
       balanceAfter: formatAmount(settled.balanceAfter, active.decimals),
       betId: bet.id,
@@ -658,7 +663,7 @@ export async function listMinesBets(
     orderBy: [desc(schema.gameBet.createdAt), desc(schema.gameBet.id)],
     where: and(...filters),
   })
-  const page = rows.slice(0, query.limit)
+  const { nextCursor, page } = pageFromRows(rows, query.limit)
   const codes = [...new Set(page.map((bet) => bet.currency))]
   const currencies = codes.length
     ? await db
@@ -669,15 +674,18 @@ export async function listMinesBets(
   const decimals = new Map(
     currencies.map((currency) => [currency.code, currency.decimals]),
   )
-  const last = page.at(-1)
-
   return {
     items: page.map((bet) => {
       const scale = decimals.get(bet.currency)
       if (scale === undefined) {
         throw new Error(`Currency missing for mines bet ${bet.id}`)
       }
-      const result = MinesBetResultSchema.parse(bet.result)
+      const result = parseStored(
+        MinesBetResultSchema,
+        bet.result,
+        'game_bet.result',
+        bet.id,
+      )
       return {
         amount: formatAmount(bet.amount, scale),
         clientSeed: bet.clientSeed,
@@ -693,13 +701,7 @@ export async function listMinesBets(
         status: minesStatus(bet.status),
       }
     }),
-    nextCursor:
-      rows.length > query.limit && last
-        ? encodeCursor({
-            createdAt: last.createdAt.toISOString(),
-            id: last.id,
-          })
-        : null,
+    nextCursor,
   }
 }
 
@@ -718,13 +720,18 @@ export async function verifyMinesBet(
     ),
   })
   if (!bet) {
-    throw httpErrors.notFound('Bet not found')
+    throw notFound('Bet not found')
   }
-  if (bet.status === ACTIVE_STATUS) {
-    throw httpErrors.badRequest('Verification is available after the game ends')
+  if (bet.status === ACTIVE_BET_STATUS) {
+    throw badRequest('Verification is available after the game ends')
   }
 
-  const result = MinesBetResultSchema.parse(bet.result)
+  const result = parseStored(
+    MinesBetResultSchema,
+    bet.result,
+    'game_bet.result',
+    bet.id,
+  )
   const seed = await getSeedById(db, bet.seedId)
   const expectedMinePositions = generateMinePositions(
     decryptSeed(seed.serverSeed, config),
@@ -732,6 +739,7 @@ export async function verifyMinesBet(
     bet.nonce,
     result.gridSize,
     result.minesCount,
+    bet.fairnessAlgorithmVersion,
   )
   const base = {
     betId: bet.id,

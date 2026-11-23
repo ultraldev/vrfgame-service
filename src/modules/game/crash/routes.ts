@@ -2,7 +2,7 @@ import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
-import { Failure } from '@/lib/schemas'
+import { resourceFailures } from '@/lib/schemas'
 
 import {
   CrashBet,
@@ -30,21 +30,9 @@ import {
 } from './service'
 
 const PREFIX = `${API_PREFIX}/games/crash`
-const failures = {
-  400: Failure,
-  401: Failure,
-  403: Failure,
-  404: Failure,
-  409: Failure,
-  500: Failure,
-  503: Failure,
-}
+const failures = resourceFailures
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
@@ -54,7 +42,7 @@ function routes(
       operationId: 'getCrashRound',
       response: { 200: CrashPublicSnapshot, ...failures },
     },
-    url: `${PREFIX}/rounds/active`,
+    url: `${PREFIX}/rounds/current`,
   })
 
   app.route({
@@ -62,11 +50,11 @@ function routes(
       listRecentCrashRounds(fastify.db, request.query.limit),
     method: 'GET',
     schema: {
-      operationId: 'listRecentCrashRounds',
+      operationId: 'getRecentCrashRounds',
       querystring: CrashRecentQuery,
       response: { 200: CrashRecentRounds, ...failures },
     },
-    url: `${PREFIX}/rounds/recent`,
+    url: `${PREFIX}/rounds`,
   })
 
   app.route({
@@ -78,7 +66,7 @@ function routes(
       params: CrashRoundParams,
       response: { 200: CrashRoundVerification, ...failures },
     },
-    url: `${PREFIX}/rounds/:roundId/verify`,
+    url: `${PREFIX}/rounds/:roundId/verification`,
   })
 
   app.route({
@@ -113,13 +101,13 @@ function routes(
       const { user } = fastify.auth.session(request)
       return cancelCrashBet(fastify.db, fastify.crash, user.id)
     },
-    method: 'POST',
+    method: 'DELETE',
     preHandler: fastify.auth.required,
     schema: {
       operationId: 'cancelCrashBet',
       response: { 200: CrashCancel, ...failures },
     },
-    url: `${PREFIX}/bets/cancel`,
+    url: `${PREFIX}/bets/active`,
   })
 
   app.route({
@@ -140,7 +128,7 @@ function routes(
       params: CrashBetParams,
       response: { 200: CrashCashOut, ...failures },
     },
-    url: `${PREFIX}/bets/:betId/cashout`,
+    url: `${PREFIX}/bets/:betId/cashouts`,
   })
 
   app.route({
@@ -151,14 +139,12 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listCrashBets',
+      operationId: 'getCrashBets',
       querystring: CrashHistoryQuery,
       response: { 200: CrashHistory, ...failures },
     },
     url: `${PREFIX}/bets`,
   })
-
-  done()
 }
 
 export default routes

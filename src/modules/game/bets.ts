@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import type { AppConfig } from '@/lib/config'
+import { conflict } from '@/lib/domain-errors'
 import { findErrorCode } from '@/lib/errors'
 import {
   assertBetAllowedInTransaction,
@@ -15,11 +16,15 @@ import { isRiskRejection } from '@/modules/risk/util'
 import {
   creditInTransaction,
   debitInTransaction,
+  finalBalanceAfter,
 } from '@/modules/wallet/ledger'
 import { ensureWallet } from '@/modules/wallet/service'
 import type { WalletReferenceType } from '@/modules/wallet/util'
 
-import { consumeNonce } from './fairness'
+import {
+  consumeNonceInTransaction,
+  FAIRNESS_ALGORITHM_VERSION,
+} from './fairness'
 import type { ConsumedSeed } from './fairness'
 import {
   assertBetAmount,
@@ -90,37 +95,8 @@ export function assertIdempotentRequest(
   requestedHash: string,
 ) {
   if (existingHash !== requestedHash) {
-    throw Object.assign(
-      new Error('Idempotency key was already used with different parameters'),
-      { statusCode: 409 },
-    )
+    throw conflict('Idempotency key was already used with different parameters')
   }
-}
-
-async function finalBalanceAfter(
-  db: Db,
-  walletId: string,
-  idempotencyKey: string,
-) {
-  const transactions = await db
-    .select()
-    .from(schema.walletTransaction)
-    .where(
-      and(
-        eq(schema.walletTransaction.walletId, walletId),
-        inArray(schema.walletTransaction.idempotencyKey, [
-          `${idempotencyKey}:debit`,
-          `${idempotencyKey}:payout`,
-        ]),
-      ),
-    )
-  const payout = transactions.find(
-    (transaction) => transaction.idempotencyKey === `${idempotencyKey}:payout`,
-  )
-  const debit = transactions.find(
-    (transaction) => transaction.idempotencyKey === `${idempotencyKey}:debit`,
-  )
-  return (payout ?? debit)?.balanceAfter ?? null
 }
 
 export async function placeSingleShotBet<
@@ -135,11 +111,10 @@ export async function placeSingleShotBet<
     assertIdempotentRequest(existing.requestHash, input.requestHash)
     const wallet = await ensureWallet(input.db, input.userId, input.active.code)
     return {
-      balanceAfter: await finalBalanceAfter(
-        input.db,
-        wallet.id,
-        input.idempotencyKey,
-      ),
+      balanceAfter: await finalBalanceAfter(input.db, wallet.id, [
+        `${input.gameSlug}:${input.idempotencyKey}:payout`,
+        `${input.gameSlug}:${input.idempotencyKey}:debit`,
+      ]),
       bet: existing,
       replayed: true,
     }
@@ -165,7 +140,7 @@ export async function placeSingleShotBet<
   try {
     const settlement = await input.db.transaction(async (tx) => {
       await assertBetAllowedInTransaction(tx, riskContext)
-      const seed = await consumeNonce(
+      const seed = await consumeNonceInTransaction(
         tx,
         input.config,
         input.userId,
@@ -177,10 +152,13 @@ export async function placeSingleShotBet<
       }
       const payout = capPayout(generated.payout, limits.maxPayout)
       const betId = randomUUID()
+      const playedAt = new Date()
+
+      await recordBetPayoutInTransaction(tx, riskContext, payout, playedAt)
 
       const debit = await debitInTransaction(tx, {
         amount: input.amount,
-        idempotencyKey: `${input.idempotencyKey}:debit`,
+        idempotencyKey: `${input.gameSlug}:${input.idempotencyKey}:debit`,
         reference: {
           referenceId: betId,
           referenceType: input.referenceTypes.bet,
@@ -192,7 +170,7 @@ export async function placeSingleShotBet<
       if (payout > 0n) {
         const credit = await creditInTransaction(tx, {
           amount: payout,
-          idempotencyKey: `${input.idempotencyKey}:payout`,
+          idempotencyKey: `${input.gameSlug}:${input.idempotencyKey}:payout`,
           reference: {
             referenceId: betId,
             referenceType: input.referenceTypes.payout,
@@ -207,7 +185,9 @@ export async function placeSingleShotBet<
         .values({
           amount: input.amount,
           clientSeed: input.clientSeed,
+          createdAt: playedAt,
           currency: input.active.code,
+          fairnessAlgorithmVersion: FAIRNESS_ALGORITHM_VERSION,
           gameId: input.game.id,
           id: betId,
           idempotencyKey: input.idempotencyKey,
@@ -232,8 +212,6 @@ export async function placeSingleShotBet<
           set: { playedAt: new Date() },
           target: [schema.userRecentGame.userId, schema.userRecentGame.gameId],
         })
-      await recordBetPayoutInTransaction(tx, riskContext, payout)
-
       return { balanceAfter, bet }
     })
 
@@ -257,11 +235,10 @@ export async function placeSingleShotBet<
     }
     assertIdempotentRequest(replay.requestHash, input.requestHash)
     return {
-      balanceAfter: await finalBalanceAfter(
-        input.db,
-        wallet.id,
-        input.idempotencyKey,
-      ),
+      balanceAfter: await finalBalanceAfter(input.db, wallet.id, [
+        `${input.gameSlug}:${input.idempotencyKey}:payout`,
+        `${input.gameSlug}:${input.idempotencyKey}:debit`,
+      ]),
       bet: replay,
       replayed: true,
     }

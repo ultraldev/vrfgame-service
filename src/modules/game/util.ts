@@ -3,6 +3,8 @@ import type { SQL } from 'drizzle-orm'
 import * as z from 'zod'
 
 import * as schema from '@/db/schema'
+import { badRequest, notFound } from '@/lib/domain-errors'
+import type { WalletTransaction } from '@/modules/wallet/ledger'
 
 const CURSOR_MAX_LENGTH = 512
 const CURSOR_PATTERN = /^[A-Za-z0-9_-]+$/u
@@ -49,9 +51,7 @@ const GameCursorPayload = z.strictObject({
 })
 
 function invalidCursor() {
-  return Object.assign(new Error('Invalid cursor'), {
-    statusCode: 400,
-  })
+  return badRequest('Invalid cursor')
 }
 
 export function encodeGameCursor(row: GameCursorRow, sort: GameSort) {
@@ -175,4 +175,43 @@ export function multiplierDetails(
     payoutCapped: payout < theoreticalPayout,
     theoreticalMultiplier: formatMultiplierCenti(theoreticalMultiplierCenti),
   }
+}
+
+/**
+ * The two `game_bet.status` values every game filters on. They were redeclared
+ * as private constants in five services.
+ */
+export const ACTIVE_BET_STATUS = 'active'
+export const SETTLED_BET_STATUS = 'settled'
+
+/**
+ * Shared helpers for the long-running games (mines, hilo) that keep several
+ * `game_bet` rows open in one transaction. Both games had byte-identical copies
+ * of these two functions.
+ */
+export async function walletInTransaction(
+  tx: WalletTransaction,
+  walletId: string,
+) {
+  const wallet = await tx.query.wallet.findFirst({
+    where: eq(schema.wallet.id, walletId),
+  })
+  if (!wallet) {
+    throw notFound('Wallet not found')
+  }
+  return wallet
+}
+
+export async function currencyInTransaction(
+  tx: WalletTransaction,
+  code: string,
+  game: string,
+) {
+  const active = await tx.query.currency.findFirst({
+    where: eq(schema.currency.code, code),
+  })
+  if (!active) {
+    throw new Error(`Currency missing for ${game} bet: ${code}`)
+  }
+  return active
 }

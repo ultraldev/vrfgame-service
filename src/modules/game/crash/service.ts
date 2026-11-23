@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 
-import { httpErrors } from '@fastify/sensible'
 import { and, desc, eq, inArray, lt, or, sql } from 'drizzle-orm'
 import type { SQL } from 'drizzle-orm'
 
@@ -8,10 +7,13 @@ import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import type { AppConfig } from '@/lib/config'
 import { currency as findCurrency } from '@/lib/currency'
-import { decodeCursor, encodeCursor } from '@/lib/cursor'
+import { decodeCursor, pageFromRows } from '@/lib/cursor'
+import { badRequest, conflict, notFound } from '@/lib/domain-errors'
+import { advisoryLock, LOCK_KEYS } from '@/lib/locks'
 import { formatAmount, parseAmount } from '@/lib/money'
 import { decryptSeed } from '@/lib/seed-cipher'
 import { SOCKET_EVENTS } from '@/lib/socket-events'
+import { parseStored } from '@/lib/stored'
 import {
   assertIdempotentRequest,
   findGameBet,
@@ -40,6 +42,7 @@ import {
   assertBetAllowedInTransaction,
   recordBetPayoutInTransaction,
   recordBetRejected,
+  recordBetRefundInTransaction,
 } from '@/modules/risk/service'
 import { isRiskRejection } from '@/modules/risk/util'
 import {
@@ -51,7 +54,6 @@ import { ensureWallet } from '@/modules/wallet/service'
 import { WALLET_REFERENCES } from '@/modules/wallet/util'
 
 const CRASH_SLUG = 'crash'
-const ROUND_LOCK_PREFIX = 'crash-round:'
 
 interface CrashBetInput extends CrashBetRequest {
   idempotencyKey: string
@@ -66,7 +68,7 @@ async function crashGame(db: Db) {
     ),
   })
   if (!game) {
-    throw httpErrors.notFound('Crash game not found')
+    throw notFound('Crash game not found')
   }
   return game
 }
@@ -84,7 +86,7 @@ async function currencyScale(db: Db, code: string) {
 function roundIdOf(result: unknown) {
   const parsed = CrashBetResultSchema.safeParse(result)
   if (!parsed.success) {
-    throw httpErrors.conflict('Idempotency key belongs to another game')
+    throw conflict('Idempotency key belongs to another game')
   }
   return parsed.data.roundId
 }
@@ -143,9 +145,11 @@ export async function placeCrashBet(
 
   try {
     const bet = await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`crash-bet:${userId}:${target.id}`}, 0))`,
-      )
+      // Lock ordering matches cashout/cancel/settlement: round first, then the
+      // per-user bet slot. Taking only the per-user lock let a bet slip into a
+      // round that crashed between the phase read and the insert.
+      await advisoryLock(tx, LOCK_KEYS.crashRound(target.id))
+      await advisoryLock(tx, LOCK_KEYS.crashBet(userId, target.id))
       const existingInTx = await tx.query.gameBet.findFirst({
         where: and(
           eq(schema.gameBet.userId, userId),
@@ -167,7 +171,7 @@ export async function placeCrashBet(
         where: eq(schema.crashRound.id, target.id),
       })
       if (!round || (round.phase !== 'pending' && round.phase !== 'betting')) {
-        throw httpErrors.conflict('Crash round is no longer accepting bets')
+        throw conflict('Crash round is no longer accepting bets')
       }
       const previousBet = await tx.query.gameBet.findFirst({
         where: and(
@@ -178,14 +182,17 @@ export async function placeCrashBet(
         ),
       })
       if (previousBet) {
-        throw httpErrors.conflict('You already placed a bet in this round')
+        throw conflict('You already placed a bet in this round')
       }
 
       await assertBetAllowedInTransaction(tx, riskContext)
       const betId = randomUUID()
       const locked = await lockInTransaction(tx, {
         amount,
-        idempotencyKey: input.idempotencyKey,
+        // Namespaced like every other game. Using the raw client key made crash
+        // the only flow whose wallet key could collide with a key the client
+        // reused for another game on the same wallet.
+        idempotencyKey: `crash-bet:${input.idempotencyKey}:lock`,
         reference: {
           referenceId: betId,
           referenceType: WALLET_REFERENCES.crashBet,
@@ -276,19 +283,17 @@ export async function cancelCrashBet(
         )
       : undefined) ?? bets[0]
   if (!bet) {
-    throw httpErrors.notFound('No active crash bet found')
+    throw notFound('No active crash bet found')
   }
   const roundId = roundIdOf(bet.result)
 
   const cancelled = await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`${ROUND_LOCK_PREFIX}${roundId}`}, 0))`,
-    )
+    await advisoryLock(tx, LOCK_KEYS.crashRound(roundId))
     const round = await tx.query.crashRound.findFirst({
       where: eq(schema.crashRound.id, roundId),
     })
     if (!round || (round.phase !== 'pending' && round.phase !== 'betting')) {
-      throw httpErrors.badRequest('Crash betting has already closed')
+      throw badRequest('Crash betting has already closed')
     }
     const [lockedBet] = await tx
       .select()
@@ -302,8 +307,19 @@ export async function cancelCrashBet(
       )
       .for('update')
     if (!lockedBet) {
-      throw httpErrors.conflict('Crash bet is no longer active')
+      throw conflict('Crash bet is no longer active')
     }
+    await recordBetRefundInTransaction(
+      tx,
+      {
+        amount: lockedBet.amount,
+        currency: lockedBet.currency,
+        game: CRASH_SLUG,
+        idempotencyKey: lockedBet.idempotencyKey,
+        userId,
+      },
+      lockedBet.createdAt,
+    )
     const unlocked = await unlockInTransaction(tx, {
       amount: lockedBet.amount,
       idempotencyKey: `${lockedBet.id}:cancel`,
@@ -354,7 +370,7 @@ export async function cashOutCrashBet(
     ),
   })
   if (!active) {
-    throw httpErrors.notFound('No active crash bet found for this round')
+    throw notFound('No active crash bet found for this round')
   }
   const currency = await currencyScale(db, active.currency)
   const limits = await getBetLimits(db, config, game.id, currency)
@@ -367,9 +383,7 @@ export async function cashOutCrashBet(
   }
 
   const settled = await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`${ROUND_LOCK_PREFIX}${roundId}`}, 0))`,
-    )
+    await advisoryLock(tx, LOCK_KEYS.crashRound(roundId))
     const round = await tx.query.crashRound.findFirst({
       where: eq(schema.crashRound.id, roundId),
     })
@@ -379,13 +393,13 @@ export async function cashOutCrashBet(
       !round.runningAt ||
       round.crashPointCenti === null
     ) {
-      throw httpErrors.badRequest('Crash round is not running')
+      throw badRequest('Crash round is not running')
     }
     const multiplierCenti = computeMultiplierCenti(
       Date.now() - round.runningAt.getTime(),
     )
     if (multiplierCenti >= round.crashPointCenti) {
-      throw httpErrors.badRequest('Round is no longer eligible for cashout')
+      throw badRequest('Round is no longer eligible for cashout')
     }
     const [lockedBet] = await tx
       .select()
@@ -399,12 +413,23 @@ export async function cashOutCrashBet(
       )
       .for('update')
     if (!lockedBet) {
-      throw httpErrors.conflict('Crash bet is no longer active')
+      throw conflict('Crash bet is no longer active')
     }
-    const result = CrashBetResultSchema.parse(lockedBet.result)
+    const result = parseStored(
+      CrashBetResultSchema,
+      lockedBet.result,
+      'game_bet.result',
+      lockedBet.id,
+    )
     const payout = capPayout(
       calculateCrashPayout(lockedBet.amount, multiplierCenti),
       limits.maxPayout,
+    )
+    await recordBetPayoutInTransaction(
+      tx,
+      { ...riskContext, idempotencyKey: lockedBet.idempotencyKey },
+      payout,
+      lockedBet.createdAt,
     )
     const balance = await settleLockInTransaction(tx, {
       idempotencyKey: `${lockedBet.id}:cashout`,
@@ -424,7 +449,6 @@ export async function cashOutCrashBet(
         status: 'cashed_out',
       })
       .where(eq(schema.gameBet.id, lockedBet.id))
-    await recordBetPayoutInTransaction(tx, riskContext, payout)
     if (balance.lockedBalanceAfter === null) {
       throw new Error('Crash cashout did not return a locked balance')
     }
@@ -488,7 +512,7 @@ export async function listCrashBets(
     orderBy: [desc(schema.gameBet.createdAt), desc(schema.gameBet.id)],
     where: and(...filters),
   })
-  const page = rows.slice(0, query.limit)
+  const { nextCursor, page } = pageFromRows(rows, query.limit)
   const codes = [...new Set(page.map((bet) => bet.currency))]
   const currencies = codes.length
     ? await db
@@ -499,15 +523,18 @@ export async function listCrashBets(
   const decimals = new Map(
     currencies.map((currency) => [currency.code, currency.decimals]),
   )
-  const last = page.at(-1)
-
   return {
     items: page.map((bet) => {
       const scale = decimals.get(bet.currency)
       if (scale === undefined) {
         throw new Error(`Currency missing for crash bet ${bet.id}`)
       }
-      const result = CrashBetResultSchema.parse(bet.result)
+      const result = parseStored(
+        CrashBetResultSchema,
+        bet.result,
+        'game_bet.result',
+        bet.id,
+      )
       return {
         amount: formatAmount(bet.amount, scale),
         createdAt: bet.createdAt.toISOString(),
@@ -523,13 +550,7 @@ export async function listCrashBets(
         status: bet.status,
       }
     }),
-    nextCursor:
-      rows.length > query.limit && last
-        ? encodeCursor({
-            createdAt: last.createdAt.toISOString(),
-            id: last.id,
-          })
-        : null,
+    nextCursor,
   }
 }
 
@@ -562,10 +583,10 @@ export async function verifyCrashRound(
     where: eq(schema.crashRound.id, roundId),
   })
   if (!round) {
-    throw httpErrors.notFound('Crash round not found')
+    throw notFound('Crash round not found')
   }
   if (round.phase !== 'crashed' || round.crashPointCenti === null) {
-    throw httpErrors.badRequest('Crash round is not revealed yet')
+    throw badRequest('Crash round is not revealed yet')
   }
   const serverSeed = decryptSeed(round.serverSeed, config)
   const expectedCrashPointCenti = generateCrashPointCenti(

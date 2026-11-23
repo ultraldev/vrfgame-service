@@ -73,12 +73,10 @@ export const CaseOpenBatchInput = CaseOpenInput.extend({
   count: z.number().int().min(1).max(CASE_OPEN_MAX_BATCH),
 })
 
-export const CaseOpenHeaders = z.object({
-  'idempotency-key': z.string().trim().min(1).max(128),
-})
+export { IdempotencyHeaders as CaseOpenHeaders } from '@/lib/schemas'
 
 export const CaseOpenParams = z.object({
-  openId: z.uuid(),
+  openingId: z.uuid(),
 })
 
 export const CaseHistoryQuery = z.object({
@@ -147,12 +145,8 @@ export const CaseOpenList = z.object({
 })
 
 export const CaseOpenBatch = z.object({
-  failed: z.array(
-    z.object({
-      error: z.string(),
-      index: z.number().int().nonnegative(),
-    }),
-  ),
+  // Batch opening is all-or-nothing: a failure aborts the request, so a
+  // successful response only ever carries the completed opens.
   opens: z.array(CaseOpen),
 })
 

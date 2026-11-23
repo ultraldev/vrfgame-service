@@ -31,9 +31,7 @@ export const MinesBetParams = z.object({
   betId: z.uuid(),
 })
 
-export const MinesBetHeaders = z.object({
-  'idempotency-key': z.string().trim().min(1).max(128),
-})
+export { IdempotencyHeaders as MinesBetHeaders } from '@/lib/schemas'
 
 export const MinesHistoryQuery = z.object({
   cursor: z.string().trim().min(1).max(512).optional(),

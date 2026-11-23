@@ -1,26 +1,27 @@
-import { httpErrors } from '@fastify/sensible'
-import { and, desc, eq, inArray, lt, or } from 'drizzle-orm'
-import type { SQL } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import type { AppConfig } from '@/lib/config'
 import { currency as findCurrency } from '@/lib/currency'
-import { decodeCursor, encodeCursor } from '@/lib/cursor'
-import { formatAmount, parseAmount } from '@/lib/money'
+import { notFound } from '@/lib/domain-errors'
+import { parseAmount } from '@/lib/money'
 import { decryptSeed } from '@/lib/seed-cipher'
+import { parseStored } from '@/lib/stored'
 import { hashGameBetRequest, placeSingleShotBet } from '@/modules/game/bets'
-import {
-  getOrCreateActiveSeed,
-  getSeedById,
-  roll,
-  rotateSeed,
-} from '@/modules/game/fairness'
+import { getSeedById, roll } from '@/modules/game/fairness'
 import {
   clampRtpBps,
   DEFAULT_GAME_RTP_BPS,
   rtpBpsToHouseEdgeBps,
 } from '@/modules/game/rtp'
+import { getActiveGame } from '@/modules/game/service'
+import {
+  gameBetResponseBase,
+  gameSeedOperations,
+  listGameBets,
+  revealVerification,
+} from '@/modules/game/single-shot'
 import { WALLET_REFERENCES } from '@/modules/wallet/util'
 
 import { DiceBetResultSchema } from './schema'
@@ -29,79 +30,42 @@ import type {
   DiceBetResponse,
   DiceHistoryFilters,
 } from './schema'
-import {
-  calculateDiceOutcome,
-  calculateDicePayout,
-  formatRoll,
-  isWinningPayout,
-} from './util'
+import { calculateDiceOutcome, calculateDicePayout, formatRoll } from './util'
 
 const DICE_SLUG = 'dice'
-const BET_SETTLED_STATUS = 'settled'
 
 interface DiceBetInput extends DiceBetRequest {
   idempotencyKey: string
 }
 
-async function requireDiceGame(db: Db) {
-  const game = await db.query.game.findFirst({
-    columns: { id: true, rtp: true },
-    where: and(
-      eq(schema.game.slug, DICE_SLUG),
-      eq(schema.game.status, 'active'),
-    ),
-  })
-  if (!game) {
-    throw httpErrors.notFound('Dice game not found')
-  }
-  return game
-}
+const diceSeeds = gameSeedOperations(DICE_SLUG, 'Dice')
 
 function betResponse(
   bet: typeof schema.gameBet.$inferSelect,
   decimals: number,
   balanceAfter?: bigint,
 ): DiceBetResponse {
-  if (bet.status !== BET_SETTLED_STATUS) {
-    throw new Error(`Unsupported dice bet status: ${bet.status}`)
-  }
-
-  const result = DiceBetResultSchema.parse(bet.result)
+  const result = parseStored(
+    DiceBetResultSchema,
+    bet.result,
+    'game_bet.result',
+    bet.id,
+  )
   return {
-    amount: formatAmount(bet.amount, decimals),
-    balanceAfter:
-      balanceAfter === undefined ? null : formatAmount(balanceAfter, decimals),
-    clientSeed: bet.clientSeed,
-    createdAt: bet.createdAt.toISOString(),
-    currency: bet.currency,
+    ...gameBetResponseBase(bet, decimals, balanceAfter, 'dice'),
     direction: result.direction,
-    id: bet.id,
-    nonce: bet.nonce,
     outcomeMatched: result.outcomeMatched,
-    payout: formatAmount(bet.payout, decimals),
     roll: formatRoll(result.roll),
-    status: 'settled',
     target: result.target,
-    won: isWinningPayout(bet.amount, bet.payout),
   }
 }
 
-export async function getDiceActiveSeed(
-  db: Db,
-  config: AppConfig,
-  userId: string,
-) {
-  const game = await requireDiceGame(db)
-  return getOrCreateActiveSeed(db, config, userId, game.id)
+export function getDiceActiveSeed(db: Db, config: AppConfig, userId: string) {
+  return diceSeeds.active(db, config, userId)
 }
 
-export async function rotateDiceSeed(
-  db: Db,
-  config: AppConfig,
-  userId: string,
-) {
-  const game = await requireDiceGame(db)
-  return rotateSeed(db, config, userId, game.id)
+export function rotateDiceSeed(db: Db, config: AppConfig, userId: string) {
+  return diceSeeds.rotate(db, config, userId)
 }
 
 export async function placeDiceBet(
@@ -111,7 +75,7 @@ export async function placeDiceBet(
   input: DiceBetInput,
 ) {
   const [game, active] = await Promise.all([
-    requireDiceGame(db),
+    getActiveGame(db, DICE_SLUG, 'Dice'),
     findCurrency(db, input.currency),
   ])
   const amount = parseAmount(input.amount, active.decimals)
@@ -179,62 +143,8 @@ export async function listDiceBets(
   userId: string,
   query: DiceHistoryFilters,
 ) {
-  const game = await requireDiceGame(db)
-  const filters: SQL[] = [
-    eq(schema.gameBet.userId, userId),
-    eq(schema.gameBet.gameId, game.id),
-    eq(schema.gameBet.status, BET_SETTLED_STATUS),
-  ]
-
-  if (query.cursor) {
-    const cursor = decodeCursor(query.cursor)
-    const createdAt = new Date(cursor.createdAt)
-    const condition = or(
-      lt(schema.gameBet.createdAt, createdAt),
-      and(
-        eq(schema.gameBet.createdAt, createdAt),
-        lt(schema.gameBet.id, cursor.id),
-      ),
-    )
-    if (condition) {
-      filters.push(condition)
-    }
-  }
-
-  const rows = await db.query.gameBet.findMany({
-    limit: query.limit + 1,
-    orderBy: [desc(schema.gameBet.createdAt), desc(schema.gameBet.id)],
-    where: and(...filters),
-  })
-  const page = rows.slice(0, query.limit)
-  const codes = [...new Set(page.map((bet) => bet.currency))]
-  const currencies = codes.length
-    ? await db
-        .select()
-        .from(schema.currency)
-        .where(inArray(schema.currency.code, codes))
-    : []
-  const decimals = new Map(
-    currencies.map((active) => [active.code, active.decimals]),
-  )
-  const last = page.at(-1)
-
-  return {
-    items: page.map((bet) => {
-      const scale = decimals.get(bet.currency)
-      if (scale === undefined) {
-        throw new Error(`Currency missing for dice bet ${bet.id}`)
-      }
-      return betResponse(bet, scale)
-    }),
-    nextCursor:
-      rows.length > query.limit && last
-        ? encodeCursor({
-            createdAt: last.createdAt.toISOString(),
-            id: last.id,
-          })
-        : null,
-  }
+  const game = await getActiveGame(db, DICE_SLUG, 'Dice')
+  return listGameBets(db, userId, game.id, query, betResponse)
 }
 
 export async function verifyDiceBet(
@@ -243,7 +153,7 @@ export async function verifyDiceBet(
   userId: string,
   betId: string,
 ) {
-  const game = await requireDiceGame(db)
+  const game = await getActiveGame(db, DICE_SLUG, 'Dice')
   const bet = await db.query.gameBet.findFirst({
     where: and(
       eq(schema.gameBet.id, betId),
@@ -252,15 +162,21 @@ export async function verifyDiceBet(
     ),
   })
   if (!bet) {
-    throw httpErrors.notFound('Bet not found')
+    throw notFound('Bet not found')
   }
 
-  const result = DiceBetResultSchema.parse(bet.result)
+  const result = parseStored(
+    DiceBetResultSchema,
+    bet.result,
+    'game_bet.result',
+    bet.id,
+  )
   const seed = await getSeedById(db, bet.seedId)
   const expectedRoll = roll(
     decryptSeed(seed.serverSeed, config),
     bet.clientSeed,
     bet.nonce,
+    bet.fairnessAlgorithmVersion,
   )
   const valid = expectedRoll === result.roll
   const base = {
@@ -273,17 +189,5 @@ export async function verifyDiceBet(
     valid,
   }
 
-  if (seed.status !== 'revealed') {
-    return {
-      ...base,
-      message: 'Server seed is not revealed yet',
-      serverSeed: null,
-    }
-  }
-
-  return {
-    ...base,
-    message: 'Verification data is complete',
-    serverSeed: decryptSeed(seed.serverSeed, config),
-  }
+  return revealVerification(seed, config, base)
 }

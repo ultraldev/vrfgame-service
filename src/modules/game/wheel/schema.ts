@@ -1,5 +1,12 @@
 import * as z from 'zod'
 
+import {
+  BaseGameBetInput,
+  createActiveSeedSchema,
+  createRevealedSeedSchema,
+  GameHistoryQuery,
+} from '@/modules/game/shared-schema'
+
 import { WHEEL_RISKS } from './util'
 
 const Segments = z.union([
@@ -11,15 +18,7 @@ const Segments = z.union([
 ])
 const Risk = z.enum(WHEEL_RISKS)
 
-export const WheelBetInput = z.object({
-  amount: z
-    .string()
-    .trim()
-    .min(1)
-    .max(64)
-    .regex(/^\d+(?:\.\d+)?$/u),
-  clientSeed: z.string().trim().min(1).max(128),
-  currency: z.string().trim().min(1).max(16).optional(),
+export const WheelBetInput = BaseGameBetInput.extend({
   risk: Risk,
   segments: Segments,
 })
@@ -45,38 +44,19 @@ export const WheelBetResultSchema = z
 
 export type WheelBetResult = z.infer<typeof WheelBetResultSchema>
 
-export const WheelBetHeaders = z.object({
-  'idempotency-key': z.string().trim().min(1).max(128),
-})
+export { IdempotencyHeaders as WheelBetHeaders } from '@/lib/schemas'
 
-export const WheelHistoryQuery = z.object({
-  cursor: z.string().trim().min(1).max(512).optional(),
-  limit: z.coerce.number().int().min(1).max(100).default(20),
-})
+export const WheelHistoryQuery = GameHistoryQuery
 
 export type WheelHistoryFilters = z.infer<typeof WheelHistoryQuery>
 
-export const WheelBetParams = z.object({
-  betId: z.uuid(),
-})
+export { GameBetParams as WheelBetParams } from '@/modules/game/shared-schema'
 
-const ActiveSeed = z.object({
-  nextNonce: z.number().int().nonnegative(),
-  seedId: z.string(),
-  serverSeedHash: z.string(),
-})
-
-const RevealedSeed = z.object({
-  nonce: z.number().int().nonnegative(),
-  seedId: z.string(),
-  serverSeed: z.string(),
-  serverSeedHash: z.string(),
-})
-
-export const WheelActiveSeed = ActiveSeed
+export const WheelActiveSeed = createActiveSeedSchema()
+const WheelRevealedSeed = createRevealedSeedSchema()
 export const WheelSeedRotation = z.object({
-  active: ActiveSeed,
-  revealed: RevealedSeed,
+  active: WheelActiveSeed,
+  revealed: WheelRevealedSeed,
 })
 
 export const WheelBet = z.object({
@@ -121,7 +101,7 @@ export const WheelVerification = z.object({
 })
 
 z.globalRegistry.add(WheelActiveSeed, { id: 'WheelActiveSeed' })
-z.globalRegistry.add(RevealedSeed, { id: 'WheelRevealedSeed' })
+z.globalRegistry.add(WheelRevealedSeed, { id: 'WheelRevealedSeed' })
 z.globalRegistry.add(WheelSeedRotation, { id: 'WheelSeedRotation' })
 z.globalRegistry.add(WheelBet, { id: 'WheelBet' })
 z.globalRegistry.add(WheelBetList, { id: 'WheelBetList' })

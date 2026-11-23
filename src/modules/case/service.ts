@@ -1,16 +1,17 @@
 import { randomUUID } from 'node:crypto'
 
-import { httpErrors } from '@fastify/sensible'
-import { and, desc, eq, ilike, inArray, lt, or } from 'drizzle-orm'
+import { and, desc, eq, ilike, isNull, lt, or } from 'drizzle-orm'
 import type { SQL } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import type { AppConfig } from '@/lib/config'
 import { currency as findCurrency } from '@/lib/currency'
-import { decodeCursor, encodeCursor } from '@/lib/cursor'
+import { decodeCursor, pageFromRows } from '@/lib/cursor'
+import { conflict, failedDependency, notFound } from '@/lib/domain-errors'
 import { findErrorCode } from '@/lib/errors'
-import { formatAmount, parseAmount } from '@/lib/money'
+import { advisoryLock, LOCK_KEYS } from '@/lib/locks'
+import { formatAmount, parseMinorUnits } from '@/lib/money'
 import { decryptSeed } from '@/lib/seed-cipher'
 import {
   assertIdempotentRequest,
@@ -31,12 +32,14 @@ import { isRiskRejection } from '@/modules/risk/util'
 import {
   creditInTransaction,
   debitInTransaction,
+  finalBalanceAfter,
 } from '@/modules/wallet/ledger'
+import type { WalletTransaction } from '@/modules/wallet/ledger'
 import { ensureWallet } from '@/modules/wallet/service'
 import { WALLET_REFERENCES } from '@/modules/wallet/util'
 
 import {
-  consumeCaseNonce,
+  consumeCaseNonceInTransaction,
   getOrCreateCaseSeed,
   requireCaseSeed,
   rotateCaseSeed,
@@ -62,7 +65,7 @@ type CrateRevisionRow = typeof schema.crateRevision.$inferSelect
 type CaseOpenRow = typeof schema.caseOpen.$inferSelect
 type CurrencyRow = typeof schema.currency.$inferSelect
 
-interface CrateContext {
+export interface CrateContext {
   active: CurrencyRow
   baseDecimals: number
   basePrice: bigint
@@ -84,12 +87,12 @@ async function publishedCrate(db: Db, slug: string) {
     ),
   })
   if (!row?.currentRevisionId || !row.baseCurrency) {
-    throw httpErrors.notFound('Crate not found')
+    throw notFound('Crate not found')
   }
   return row
 }
 
-async function crateContext(
+export async function getCrateContext(
   db: Db,
   slug: string,
   requestedCurrency?: string,
@@ -103,7 +106,7 @@ async function crateContext(
     findCurrency(db, crate.baseCurrency ?? undefined),
   ])
   if (!revision) {
-    throw httpErrors.notFound('Crate revision not found')
+    throw notFound('Crate revision not found')
   }
   const [priceRow, basePriceRow] = await Promise.all([
     db.query.cratePrice.findFirst({
@@ -120,7 +123,7 @@ async function crateContext(
     }),
   ])
   if (!priceRow || !basePriceRow) {
-    throw httpErrors.notFound('Crate price is not available for this currency')
+    throw notFound('Crate price is not available for this currency')
   }
 
   return {
@@ -133,18 +136,14 @@ async function crateContext(
   }
 }
 
-function parseItemPayout(item: { payout: string }, decimals: number) {
-  return parseAmount(item.payout, decimals)
+function parseItemPayout(item: { payout: string }) {
+  return parseMinorUnits(item.payout)
 }
 
-function maxMultiplier(
-  revision: CrateRevisionRow,
-  baseDecimals: number,
-  basePrice: bigint,
-) {
+function maxMultiplier(revision: CrateRevisionRow, basePrice: bigint) {
   let maxCenti = 0n
   for (const item of revision.items) {
-    const payout = parseItemPayout(item, baseDecimals)
+    const payout = parseItemPayout(item)
     if (basePrice <= 0n) {
       continue
     }
@@ -162,11 +161,7 @@ function crateSummary(context: CrateContext) {
     currency: context.active.code,
     decimals: context.active.decimals,
     id: context.crate.id,
-    maxMultiplier: maxMultiplier(
-      context.revision,
-      context.baseDecimals,
-      context.basePrice,
-    ),
+    maxMultiplier: maxMultiplier(context.revision, context.basePrice),
     name: context.crate.name,
     price: formatAmount(context.price, context.active.decimals),
     rtpBps: context.revision.rtpBps,
@@ -186,10 +181,7 @@ function crateDetail(context: CrateContext): CrateDetailResponse {
       return {
         id: item.id,
         imageUrl: item.imageUrl,
-        multiplier: crateMultiplier(
-          parseItemPayout(item, context.baseDecimals),
-          context.basePrice,
-        ),
+        multiplier: crateMultiplier(parseItemPayout(item), context.basePrice),
         name: item.name,
         oddsPercent: (probability * 100).toFixed(4),
         oneIn:
@@ -237,7 +229,7 @@ export async function listCrates(db: Db, query: CrateListFilters) {
     .limit(query.limit)
 
   const items = await Promise.all(
-    rows.map(({ crate }) => crateContext(db, crate.slug, active.code)),
+    rows.map(({ crate }) => getCrateContext(db, crate.slug, active.code)),
   )
   return {
     currency: active.code,
@@ -251,7 +243,7 @@ export async function getCrate(
   slug: string,
   requestedCurrency?: string,
 ) {
-  return crateDetail(await crateContext(db, slug, requestedCurrency))
+  return crateDetail(await getCrateContext(db, slug, requestedCurrency))
 }
 
 export function getActiveCaseSeed(db: Db, config: AppConfig, userId: string) {
@@ -266,36 +258,14 @@ export function rotateActiveCaseSeed(
   return rotateCaseSeed(db, config, userId)
 }
 
-async function finalBalanceAfter(
-  db: Db,
-  walletId: string,
-  idempotencyKey: string,
-) {
-  const rows = await db
-    .select()
-    .from(schema.walletTransaction)
-    .where(
-      and(
-        eq(schema.walletTransaction.walletId, walletId),
-        inArray(schema.walletTransaction.idempotencyKey, [
-          `${idempotencyKey}:debit`,
-          `${idempotencyKey}:payout`,
-        ]),
-      ),
-    )
-  return (
-    (
-      rows.find((row) => row.idempotencyKey === `${idempotencyKey}:payout`) ??
-      rows.find((row) => row.idempotencyKey === `${idempotencyKey}:debit`)
-    )?.balanceAfter ?? null
-  )
-}
-
 async function openResponse(
   db: Db,
   open: CaseOpenRow,
   balanceAfter?: bigint,
 ): Promise<CaseOpenResponse> {
+  if (!open.seedId) {
+    throw failedDependency('Case open seed is missing')
+  }
   const [revision, seed, active] = await Promise.all([
     db.query.crateRevision.findFirst({
       where: eq(schema.crateRevision.id, open.revisionId),
@@ -305,7 +275,7 @@ async function openResponse(
   ])
   const item = revision?.items[open.result.itemIndex]
   if (!revision || !item) {
-    throw new Error('Case open revision item is missing')
+    throw failedDependency('Case open revision item is missing')
   }
 
   return {
@@ -340,13 +310,149 @@ async function openResponse(
   }
 }
 
+interface CaseOpenRiskContext {
+  amount: bigint
+  currency: string
+  game: string
+  idempotencyKey: string
+  userId: string
+}
+
+interface CrateOpenSettlementInput {
+  clientSeed: string
+  config: AppConfig
+  context: CrateContext
+  idempotencyKey: string
+  maxPayout: bigint | null
+  requestHash: string
+  riskContext: CaseOpenRiskContext
+  userId: string
+  walletId: string
+}
+
+interface CrateOpenSettlement {
+  balanceAfter: bigint | null
+  open: CaseOpenRow
+}
+
+async function openCrateInTransaction(
+  tx: WalletTransaction,
+  input: CrateOpenSettlementInput,
+): Promise<CrateOpenSettlement> {
+  const existing = await tx.query.caseOpen.findFirst({
+    where: and(
+      eq(schema.caseOpen.userId, input.userId),
+      eq(schema.caseOpen.idempotencyKey, input.idempotencyKey),
+    ),
+  })
+  if (existing) {
+    assertIdempotentRequest(existing.requestHash, input.requestHash)
+    return { balanceAfter: null, open: existing }
+  }
+
+  await assertBetAllowedInTransaction(tx, input.riskContext)
+  const seed = await consumeCaseNonceInTransaction(
+    tx,
+    input.config,
+    input.userId,
+  )
+  const unit = caseUnitInterval(seed.serverSeed, input.clientSeed, seed.nonce)
+  const itemIndex = pickCrateItemIndex(input.context.revision.items, unit)
+  const item = input.context.revision.items[itemIndex]
+  if (!item) {
+    throw failedDependency('Case drop table selection failed')
+  }
+  const theoretical = convertCratePayout(
+    parseItemPayout(item),
+    input.context.basePrice,
+    input.context.price,
+  )
+  const payout = capPayout(theoretical, input.maxPayout)
+  const openId = randomUUID()
+  const result = {
+    crateId: input.context.crate.id,
+    crateSlug: input.context.crate.slug,
+    crateVersion: input.context.crate.version,
+    itemId: item.id,
+    itemIndex,
+    itemPayout: item.payout,
+    payoutCapped: payout < theoretical,
+    revisionId: input.context.revision.id,
+  }
+
+  await recordBetPayoutInTransaction(tx, input.riskContext, payout)
+
+  const debit = await debitInTransaction(tx, {
+    amount: input.context.price,
+    idempotencyKey: `case:${input.idempotencyKey}:debit`,
+    reference: {
+      referenceId: openId,
+      referenceType: WALLET_REFERENCES.caseBet,
+    },
+    walletId: input.walletId,
+  })
+  let balanceAfter = debit.balanceAfter
+  if (payout > 0n) {
+    const credit = await creditInTransaction(tx, {
+      amount: payout,
+      idempotencyKey: `case:${input.idempotencyKey}:payout`,
+      reference: {
+        referenceId: openId,
+        referenceType: WALLET_REFERENCES.casePayout,
+      },
+      walletId: input.walletId,
+    })
+    balanceAfter = credit.balanceAfter
+  }
+
+  const [created] = await tx
+    .insert(schema.caseOpen)
+    .values({
+      amount: input.context.price,
+      clientSeed: input.clientSeed,
+      crateId: input.context.crate.id,
+      currency: input.context.active.code,
+      id: openId,
+      idempotencyKey: input.idempotencyKey,
+      nonce: seed.nonce,
+      payout,
+      requestHash: input.requestHash,
+      result,
+      revisionId: input.context.revision.id,
+      seedId: seed.seedId,
+      status: 'settled',
+      userId: input.userId,
+      walletId: input.walletId,
+    })
+    .returning()
+  if (!created) {
+    throw failedDependency('Failed to record case open')
+  }
+  return { balanceAfter, open: created }
+}
+
+async function settlementResponse(
+  db: Db,
+  settlement: CrateOpenSettlement,
+  idempotencyKey: string,
+  walletId: string,
+) {
+  const balanceAfter =
+    settlement.balanceAfter ??
+    (await finalBalanceAfter(db, walletId, [
+      `case:${idempotencyKey}:payout`,
+      `case:${idempotencyKey}:debit`,
+    ]))
+  return openResponse(db, settlement.open, balanceAfter ?? undefined)
+}
+
 export async function openCrate(
   db: Db,
   config: AppConfig,
   userId: string,
   input: OpenCrateInput,
 ): Promise<CaseOpenResponse> {
-  const context = await crateContext(db, input.crateSlug, input.currency)
+  const context = await getCrateContext(db, input.crateSlug, input.currency)
   const requestHash = hashGameBetRequest('case', {
     clientSeed: input.clientSeed,
     crateSlug: context.crate.slug,
@@ -366,8 +472,10 @@ export async function openCrate(
     return openResponse(
       db,
       existing,
-      (await finalBalanceAfter(db, wallet.id, input.idempotencyKey)) ??
-        undefined,
+      (await finalBalanceAfter(db, wallet.id, [
+        `case:${input.idempotencyKey}:payout`,
+        `case:${input.idempotencyKey}:debit`,
+      ])) ?? undefined,
     )
   }
 
@@ -384,89 +492,21 @@ export async function openCrate(
   }
 
   try {
-    const settlement = await db.transaction(async (tx) => {
-      await assertBetAllowedInTransaction(tx, riskContext)
-      const seed = await consumeCaseNonce(tx, config, userId)
-      const unit = caseUnitInterval(
-        seed.serverSeed,
-        input.clientSeed,
-        seed.nonce,
-      )
-      const itemIndex = pickCrateItemIndex(context.revision.items, unit)
-      const item = context.revision.items[itemIndex]
-      if (!item) {
-        throw new Error('Case drop table selection failed')
-      }
-      const itemPayout = parseItemPayout(item, context.baseDecimals)
-      const theoretical = convertCratePayout(
-        itemPayout,
-        context.basePrice,
-        context.price,
-      )
-      const payout = capPayout(theoretical, limits.maxPayout)
-      const openId = randomUUID()
-      const result = {
-        crateId: context.crate.id,
-        crateSlug: context.crate.slug,
-        crateVersion: context.crate.version,
-        itemId: item.id,
-        itemIndex,
-        itemPayout: item.payout,
-        payoutCapped: payout < theoretical,
-        revisionId: context.revision.id,
-      }
-
-      const debit = await debitInTransaction(tx, {
-        amount: context.price,
-        idempotencyKey: `${input.idempotencyKey}:debit`,
-        reference: {
-          referenceId: openId,
-          referenceType: WALLET_REFERENCES.caseBet,
-        },
+    const settlement = await db.transaction((tx) =>
+      openCrateInTransaction(tx, {
+        clientSeed: input.clientSeed,
+        config,
+        context,
+        idempotencyKey: input.idempotencyKey,
+        maxPayout: limits.maxPayout,
+        requestHash,
+        riskContext,
+        userId,
         walletId: wallet.id,
-      })
-      let balanceAfter = debit.balanceAfter
-      if (payout > 0n) {
-        const credit = await creditInTransaction(tx, {
-          amount: payout,
-          idempotencyKey: `${input.idempotencyKey}:payout`,
-          reference: {
-            referenceId: openId,
-            referenceType: WALLET_REFERENCES.casePayout,
-          },
-          walletId: wallet.id,
-        })
-        balanceAfter = credit.balanceAfter
-      }
+      }),
+    )
 
-      const [created] = await tx
-        .insert(schema.caseOpen)
-        .values({
-          amount: context.price,
-          clientSeed: input.clientSeed,
-          crateId: context.crate.id,
-          currency: context.active.code,
-          id: openId,
-          idempotencyKey: input.idempotencyKey,
-          nonce: seed.nonce,
-          payout,
-          requestHash,
-          result,
-          revisionId: context.revision.id,
-          seedId: seed.seedId,
-          status: 'settled',
-          userId,
-          walletId: wallet.id,
-        })
-        .returning()
-      if (!created) {
-        throw new Error('Failed to record case open')
-      }
-      await recordBetPayoutInTransaction(tx, riskContext, payout)
-      return { balanceAfter, open: created }
-    })
-
-    return openResponse(db, settlement.open, settlement.balanceAfter)
+    return settlementResponse(db, settlement, input.idempotencyKey, wallet.id)
   } catch (error) {
     if (isRiskRejection(error)) {
       await recordBetRejected(db, riskContext, error.code)
@@ -488,20 +528,12 @@ export async function openCrate(
     return openResponse(
       db,
       replay,
-      (await finalBalanceAfter(db, wallet.id, input.idempotencyKey)) ??
-        undefined,
+      (await finalBalanceAfter(db, wallet.id, [
+        `case:${input.idempotencyKey}:payout`,
+        `case:${input.idempotencyKey}:debit`,
+      ])) ?? undefined,
     )
   }
-}
-
-function errorMessage(error: unknown) {
-  if (!(error instanceof Error)) {
-    return 'Unknown case open failure'
-  }
-  const statusCode = 'statusCode' in error ? error.statusCode : undefined
-  return typeof statusCode === 'number' && statusCode >= 500
-    ? 'Internal Server Error'
-    : error.message
 }
 
 export async function openCrateBatch(
@@ -510,7 +542,7 @@ export async function openCrateBatch(
   userId: string,
   input: OpenCrateInput & { count: number },
 ): Promise<CaseOpenBatchResponse> {
-  const context = await crateContext(db, input.crateSlug, input.currency)
+  const context = await getCrateContext(db, input.crateSlug, input.currency)
   const requestHash = hashGameBetRequest('case', {
     clientSeed: input.clientSeed,
     count: input.count,
@@ -528,23 +560,97 @@ export async function openCrateBatch(
     assertIdempotentRequest(first.requestHash, requestHash)
   }
 
-  const opens: CaseOpenResponse[] = []
-  const failed: CaseOpenBatchResponse['failed'] = []
+  const wallet = await ensureWallet(db, userId, context.active.code)
+  assertBettingCurrency(context.active)
+  const limits = getDefaultBetLimits(config, context.active)
+  assertBetAmount(context.price, limits)
+  let rejectedContext: CaseOpenRiskContext | null = null
 
-  for (let index = 0; index < input.count; index += 1) {
-    try {
+  try {
+    const settlements = await db.transaction(async (tx) => {
+      await advisoryLock(tx, LOCK_KEYS.caseBatch(userId, input.idempotencyKey))
+      const results: CrateOpenSettlement[] = []
+      for (let index = 0; index < input.count; index += 1) {
+        const itemKey = `${input.idempotencyKey}:${index}`
+        rejectedContext = {
+          amount: context.price,
+          currency: context.active.code,
+          game: 'case',
+          idempotencyKey: itemKey,
+          userId,
+        }
+        results.push(
+          await openCrateInTransaction(tx, {
+            clientSeed: input.clientSeed,
+            config,
+            context,
+            idempotencyKey: itemKey,
+            maxPayout: limits.maxPayout,
+            requestHash,
+            riskContext: rejectedContext,
+            userId,
+            walletId: wallet.id,
+          }),
+        )
+      }
+      return results
+    })
+
+    const opens: CaseOpenResponse[] = []
+    for (const [index, settlement] of settlements.entries()) {
       opens.push(
-        await openCrate(db, config, userId, {
-          ...input,
-          batchCount: input.count,
-          idempotencyKey: `${input.idempotencyKey}:${index}`,
-        }),
+        await settlementResponse(
+          db,
+          settlement,
+          `${input.idempotencyKey}:${index}`,
+          wallet.id,
+        ),
       )
-    } catch (error) {
-      failed.push({ error: errorMessage(error), index })
+    }
+    return { opens }
+  } catch (error) {
+    if (isRiskRejection(error) && rejectedContext) {
+      await recordBetRejected(db, rejectedContext, error.code)
+    }
+    if (findErrorCode(error) !== '23505') {
+      throw error
+    }
+    const replay = await db.query.caseOpen.findMany({
+      where: and(
+        eq(schema.caseOpen.userId, userId),
+        ...Array.from({ length: input.count }, (_, index) =>
+          eq(
+            schema.caseOpen.idempotencyKey,
+            `${input.idempotencyKey}:${index}`,
+          ),
+        ),
+      ),
+    })
+    if (replay.length !== input.count) {
+      throw error
+    }
+    for (const open of replay) {
+      assertIdempotentRequest(open.requestHash, requestHash)
+    }
+    const byKey = new Map(replay.map((open) => [open.idempotencyKey, open]))
+    return {
+      opens: await Promise.all(
+        Array.from({ length: input.count }, (_, index) => {
+          const key = `${input.idempotencyKey}:${index}`
+          const open = byKey.get(key)
+          if (!open) {
+            throw error
+          }
+          return settlementResponse(
+            db,
+            { balanceAfter: null, open },
+            key,
+            wallet.id,
+          )
+        }),
+      ),
     }
   }
-  return { failed, opens }
 }
 
 export async function listCaseOpens(
@@ -555,6 +661,7 @@ export async function listCaseOpens(
   const filters: SQL[] = [
     eq(schema.caseOpen.userId, userId),
     eq(schema.caseOpen.status, 'settled'),
+    isNull(schema.caseOpen.battleId),
   ]
   if (query.crateSlug) {
     const crate = await db.query.crate.findFirst({
@@ -586,16 +693,12 @@ export async function listCaseOpens(
     orderBy: [desc(schema.caseOpen.createdAt), desc(schema.caseOpen.id)],
     where: and(...filters),
   })
-  const page = rows.slice(0, query.limit)
-  const last = page.at(-1)
+  const { nextCursor, page } = pageFromRows(rows, query.limit)
   return {
     items: await Promise.all(
       page.map((row) => openResponse(db, row, undefined)),
     ),
-    nextCursor:
-      rows.length > query.limit && last
-        ? encodeCursor({ createdAt: last.createdAt.toISOString(), id: last.id })
-        : null,
+    nextCursor,
   }
 }
 
@@ -612,7 +715,10 @@ export async function verifyCaseOpen(
     ),
   })
   if (!open) {
-    throw httpErrors.notFound('Case open not found')
+    throw notFound('Case open not found')
+  }
+  if (!open.seedId) {
+    throw conflict('Battle opens are verified through the battle')
   }
   const [revision, seed] = await Promise.all([
     db.query.crateRevision.findFirst({
@@ -621,7 +727,7 @@ export async function verifyCaseOpen(
     requireCaseSeed(db, open.seedId),
   ])
   if (!revision) {
-    throw httpErrors.notFound('Crate revision not found')
+    throw notFound('Crate revision not found')
   }
   const expectedItemIndex = pickCrateItemIndex(
     revision.items,

@@ -6,14 +6,7 @@ import { currency } from '@/lib/currency'
 import { formatAmount } from '@/lib/money'
 import { gameCoverUrl } from '@/modules/game/util'
 
-import {
-  games as rankGames,
-  gift,
-  multiplier,
-  ordered,
-  outcome,
-  rtp,
-} from './util'
+import { games as rankGames, multiplier, ordered, outcome, rtp } from './util'
 
 type Round = typeof schema.raffleRound.$inferSelect
 
@@ -71,17 +64,11 @@ export async function listGames(db: Db) {
 
 function publicRound(row: Round, decimals: number) {
   return {
-    botShares: row.botShares,
     capacity: row.capacity,
     currency: row.payoutCurrency,
     earlyWindowSec: row.earlyWindowSec,
     endsAt: row.endsAt.toISOString(),
-    giftRemaining: Math.max(
-      0,
-      gift(row.capacity, row.giftCapBps) - row.soldGift,
-    ),
     id: row.id,
-    myGiftShares: 0,
     myOutcome: outcome({
       myShares: 0,
       status: row.status,
@@ -95,7 +82,6 @@ function publicRound(row: Round, decimals: number) {
     serverSeedHash: row.serverSeedHash,
     sharePrice: formatAmount(row.sharePrice, decimals),
     sold: row.sold,
-    soldGift: row.soldGift,
     startsAt: row.startsAt.toISOString(),
     status: row.status,
     tauBps: row.tauBps,

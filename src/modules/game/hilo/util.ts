@@ -1,3 +1,4 @@
+import { floorBps } from '@/lib/money'
 import { pfRangedInt } from '@/modules/game/fairness'
 
 export const HILO_MIN_CARD = 1
@@ -24,6 +25,11 @@ export interface HiloBetResult {
   cumulativeMultiplierBps: number
   cumulativeMultiplierCenti: number
   currentCard: number
+  /**
+   * Fair (house-edge-free) cumulative multiplier. The configured RTP is applied
+   * exactly once to this value, so compounding steps never multiply the edge.
+   */
+  fairMultiplierBps?: number
   rounds: HiloRound[]
 }
 
@@ -31,8 +37,9 @@ export function drawHiloCard(
   serverSeed: string,
   clientSeed: string,
   nonce: number,
+  algorithmVersion?: number,
 ) {
-  return pfRangedInt(serverSeed, clientSeed, nonce, 0, 13) + 1
+  return pfRangedInt(serverSeed, clientSeed, nonce, 0, 13, algorithmVersion) + 1
 }
 
 export function availableDirections(card: number) {
@@ -59,18 +66,27 @@ export function winCount(card: number, direction: HiloDirection) {
   return card === HILO_MAX_CARD ? HILO_MAX_CARD - 1 : card
 }
 
-export function getHiloMultiplierBps(
-  card: number,
-  direction: HiloDirection,
-  houseEdgeBps: number,
-) {
+/**
+ * Fair per-step multiplier: the reciprocal of the win probability expressed in
+ * basis points. The house edge is deliberately not applied here; apply it once
+ * on the accumulated multiplier with {@link applyHiloRtpBps}.
+ */
+export function getHiloMultiplierBps(card: number, direction: HiloDirection) {
   const count = winCount(card, direction)
   if (count <= 0) {
     return HILO_ONE_BPS
   }
-  const fairBps = (13 * HILO_ONE_BPS) / count
-  const adjustedBps = (fairBps * (10_000 - houseEdgeBps)) / 10_000
-  return Math.max(HILO_ONE_BPS, Math.floor(adjustedBps))
+  return Math.max(HILO_ONE_BPS, Math.floor((13 * HILO_ONE_BPS) / count))
+}
+
+export function applyHiloRtpBps(fairMultiplierBps: number, rtpBps: number) {
+  return Math.max(
+    HILO_ONE_BPS,
+    Math.min(
+      HILO_MAX_MULTIPLIER_BPS,
+      Number(floorBps(BigInt(fairMultiplierBps), rtpBps)),
+    ),
+  )
 }
 
 export function compoundHiloMultiplierBps(
@@ -94,6 +110,38 @@ export function readCumulativeMultiplierBps(result: {
   return (
     result.cumulativeMultiplierBps ?? result.cumulativeMultiplierCenti * 100
   )
+}
+
+export function readFairMultiplierBps(result: {
+  cumulativeMultiplierBps?: number
+  cumulativeMultiplierCenti: number
+  fairMultiplierBps?: number
+}) {
+  const fair = result.fairMultiplierBps
+  if (typeof fair === 'number' && fair > 0) {
+    return fair
+  }
+  // Bets created before the fair multiplier was persisted already had the edge
+  // folded into every step; treat the stored value as final.
+  return readCumulativeMultiplierBps(result)
+}
+
+/**
+ * The multiplier actually paid out. The configured RTP is applied once to the
+ * fair cumulative multiplier, so a longer streak never compounds the edge.
+ */
+export function hiloPayableMultiplierBps(
+  result: {
+    cumulativeMultiplierBps?: number
+    cumulativeMultiplierCenti: number
+    fairMultiplierBps?: number
+  },
+  rtpBps: number,
+) {
+  if (typeof result.fairMultiplierBps === 'number') {
+    return applyHiloRtpBps(result.fairMultiplierBps, rtpBps)
+  }
+  return readCumulativeMultiplierBps(result)
 }
 
 export function calculateHiloPayoutBps(amount: bigint, multiplierBps: number) {

@@ -132,10 +132,6 @@ export function rtp(
   return Number((weighted * 10_000n) / (basePrice * BigInt(weight)))
 }
 
-export function gift(capacity: number, bps: number) {
-  return Math.floor((capacity * bps) / 10_000)
-}
-
 export function outcome(input: {
   myShares: number
   status: string

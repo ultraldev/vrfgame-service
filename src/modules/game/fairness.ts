@@ -1,11 +1,12 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 
-import { httpErrors } from '@fastify/sensible'
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import type { AppConfig } from '@/lib/config'
+import { conflict, notFound } from '@/lib/domain-errors'
+import { advisoryLock, LOCK_KEYS } from '@/lib/locks'
 import { decryptSeed, encryptSeed } from '@/lib/seed-cipher'
 import type { WalletTransaction } from '@/modules/wallet/ledger'
 
@@ -24,16 +25,85 @@ export interface ConsumedSeed {
 
 const UINT32_RANGE = 0x1_00_00_00_00
 
+/**
+ * Version of the provably-fair mapping.
+ *
+ * Version 1 scaled a uint32 by a float, which is biased for bounds that do not
+ * divide 2^32. Version 2 uses rejection sampling. Bets record the version they
+ * were settled with so an already-recorded outcome can still be reproduced;
+ * new bets always use the current version.
+ */
+export const FAIRNESS_ALGORITHM_VERSION = 2
+/**
+ * Number of complete `bound`-sized buckets in the uint32 range. Values at or
+ * above `bucketCount * bound` are discarded so every bucket is equally likely;
+ * the naive `uint32 / 2^32 * bound` mapping is measurably biased for most
+ * bounds and this value feeds shuffled mine boards.
+ */
+function rejectionLimit(bound: number) {
+  return UINT32_RANGE - (UINT32_RANGE % bound)
+}
+
 export function hashServerSeed(serverSeed: string) {
   return createHash('sha256').update(serverSeed).digest('hex')
 }
 
-export function roll(serverSeed: string, clientSeed: string, nonce: number) {
+/** Dice outcome in basis points: 0.00 through 99.99. */
+export const DICE_ROLL_BOUND = 10_000
+
+/** Version-1 dice roll, kept only to verify bets settled before version 2. */
+export function legacyRoll(
+  serverSeed: string,
+  clientSeed: string,
+  nonce: number,
+) {
   const digest = createHmac('sha256', serverSeed)
     .update(`${clientSeed}:${nonce}`)
     .digest('hex')
   const uint32 = Number.parseInt(digest.slice(0, 8), 16)
-  return Math.floor((uint32 / UINT32_RANGE) * 10_000)
+  return Math.floor((uint32 / UINT32_RANGE) * DICE_ROLL_BOUND)
+}
+
+/** Version-1 ranged draw: biased float mapping kept for legacy verification. */
+export function legacyRangedInt(
+  serverSeed: string,
+  clientSeed: string,
+  nonce: number,
+  cursor: number,
+  bound: number,
+) {
+  const digest = createHmac('sha256', serverSeed)
+    .update(`${clientSeed}:${nonce}:${cursor}`)
+    .digest('hex')
+  const uint32 = Number.parseInt(digest.slice(0, 8), 16)
+  return Math.floor((uint32 / UINT32_RANGE) * bound)
+}
+
+/**
+ * Dice roll for the version recorded on the bet. Verification passes the stored
+ * version so a historical result stays reproducible after the mapping changes.
+ */
+export function roll(
+  serverSeed: string,
+  clientSeed: string,
+  nonce: number,
+  algorithmVersion = FAIRNESS_ALGORITHM_VERSION,
+) {
+  if (algorithmVersion < FAIRNESS_ALGORITHM_VERSION) {
+    return legacyRoll(serverSeed, clientSeed, nonce)
+  }
+  const limit = rejectionLimit(DICE_ROLL_BOUND)
+  for (let attempt = 0; ; attempt += 1) {
+    const digest = createHmac('sha256', serverSeed)
+      .update(`${clientSeed}:${nonce}:${attempt}`)
+      .digest('hex')
+    const uint32 = Number.parseInt(digest.slice(0, 8), 16)
+    // Same unbiased mapping as `pfRangedInt`: 10000 does not divide 2^32, so a
+    // float scaling would make the lowest outcomes slightly more likely.
+    if (uint32 < limit) {
+      return uint32 % DICE_ROLL_BOUND
+    }
+  }
 }
 
 export function pfUint32(
@@ -54,10 +124,26 @@ export function pfRangedInt(
   nonce: number,
   cursor: number,
   bound: number,
+  algorithmVersion = FAIRNESS_ALGORITHM_VERSION,
 ) {
-  return Math.floor(
-    (pfUint32(serverSeed, clientSeed, nonce, cursor) / UINT32_RANGE) * bound,
-  )
+  if (algorithmVersion < FAIRNESS_ALGORITHM_VERSION) {
+    return legacyRangedInt(serverSeed, clientSeed, nonce, cursor, bound)
+  }
+  if (!Number.isSafeInteger(bound) || bound <= 0) {
+    throw new Error('Random bound must be a positive integer')
+  }
+  if (bound === 1) {
+    return 0
+  }
+  const limit = rejectionLimit(bound)
+  for (let attempt = 0; ; attempt += 1) {
+    // Each rejection costs another HMAC; the loop terminates with probability
+    // 1 and the retry cursor keeps the draw deterministic and verifiable.
+    const value = pfUint32(serverSeed, clientSeed, nonce, cursor + attempt)
+    if (value < limit) {
+      return value % bound
+    }
+  }
 }
 
 async function lockUserGameSeed(
@@ -65,9 +151,7 @@ async function lockUserGameSeed(
   userId: string,
   gameId: string,
 ) {
-  await tx.execute(
-    sql`select pg_advisory_xact_lock(hashtextextended(${`fairness:${userId}:${gameId}`}, 0))`,
-  )
+  await advisoryLock(tx, LOCK_KEYS.fairness(userId, gameId))
 }
 
 async function createActiveSeed(
@@ -124,7 +208,7 @@ export async function getOrCreateActiveSeed(
   } satisfies ActiveSeed
 }
 
-export async function consumeNonce(
+export async function consumeNonceInTransaction(
   tx: WalletTransaction,
   config: AppConfig,
   userId: string,
@@ -180,7 +264,7 @@ export function rotateSeed(
       ),
     })
     if (activeBet) {
-      throw httpErrors.conflict(
+      throw conflict(
         'Finish or cash out the current game before rotating the seed',
       )
     }
@@ -198,7 +282,7 @@ export function rotateSeed(
       .for('update')
 
     if (!active) {
-      throw httpErrors.notFound('No active seed found')
+      throw notFound('No active seed found')
     }
 
     const [revealed] = await tx
@@ -228,15 +312,18 @@ export function rotateSeed(
   })
 }
 
-export async function getSeedById(db: Db, seedId: string | null) {
+export async function getSeedById(
+  db: Pick<Db, 'query'>,
+  seedId: string | null,
+) {
   if (!seedId) {
-    throw httpErrors.notFound('Seed not found')
+    throw notFound('Seed not found')
   }
   const seed = await db.query.fairnessSeed.findFirst({
     where: eq(schema.fairnessSeed.id, seedId),
   })
   if (!seed) {
-    throw httpErrors.notFound('Seed not found')
+    throw notFound('Seed not found')
   }
   return seed
 }

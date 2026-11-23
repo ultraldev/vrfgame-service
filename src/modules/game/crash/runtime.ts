@@ -1,20 +1,19 @@
 import { randomUUID } from 'node:crypto'
 
-import { and, desc, eq, inArray, sql } from 'drizzle-orm'
+import { and, desc, eq, sql } from 'drizzle-orm'
 import type { FastifyBaseLogger } from 'fastify'
 import type Redis from 'ioredis'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import type { AppConfig } from '@/lib/config'
+import { conflict, serviceUnavailable } from '@/lib/domain-errors'
 import { BackgroundJobs } from '@/lib/jobs'
 import { redisLeaderLock } from '@/lib/leader'
-import { formatAmount } from '@/lib/money'
+import { advisoryLock, LOCK_KEYS } from '@/lib/locks'
 import { decryptSeed, encryptSeed } from '@/lib/seed-cipher'
 import { REALTIME_CHANNEL, SOCKET_EVENTS } from '@/lib/socket-events'
-import { settleLockInTransaction } from '@/modules/wallet/ledger'
 import { balanceSnapshot } from '@/modules/wallet/service'
-import { WALLET_REFERENCES } from '@/modules/wallet/util'
 
 import {
   CrashEngine,
@@ -23,7 +22,18 @@ import {
   formatMultiplier,
   generateCrashPointCenti,
 } from './engine'
+import { loadRoundBets } from './round-view'
+import type { PublicRoundBet } from './round-view'
 import type { CrashPhase, CrashSnapshot } from './schema'
+import { settleActiveBets } from './settlement'
+import {
+  enginePhaseOf,
+  extrapolateSnapshot,
+  phaseElapsed,
+  phaseOf,
+  SnapshotEnvelopeSchema,
+} from './snapshot'
+import type { CrashRoundRow, SnapshotEnvelope } from './snapshot'
 
 const CRASH_SLUG = 'crash'
 const CRASH_GAME_ID_KEY = 'crash:game_id'
@@ -31,73 +41,7 @@ const INTERNAL_REFRESH_CHANNEL = 'vrfgame:crash:refresh_bets'
 const LEADER_KEY = 'crash:leader'
 const SNAPSHOT_KEY = 'crash:snapshot'
 const TICK_MS = 50
-
-type CrashRoundRow = typeof schema.crashRound.$inferSelect
-interface PublicRoundBet {
-  amount: string
-  status?: 'active' | 'cashed_out' | 'lost'
-  userId: string
-}
-
-interface SnapshotEnvelope {
-  snapshot: CrashSnapshot
-  updatedAt: number
-}
-
-function phaseOf(value: string): CrashPhase {
-  if (
-    value === 'pending' ||
-    value === 'betting' ||
-    value === 'running' ||
-    value === 'crashed'
-  ) {
-    return value
-  }
-  throw new Error(`Unsupported crash phase: ${value}`)
-}
-
-function enginePhaseOf(value: string): 'betting' | 'running' | 'crashed' {
-  if (value === 'betting' || value === 'running' || value === 'crashed') {
-    return value
-  }
-  throw new Error(`Crash round is not ready for the engine: ${value}`)
-}
-
-function extrapolateSnapshot(
-  envelope: SnapshotEnvelope,
-  now = Date.now(),
-): CrashSnapshot {
-  const elapsed = Math.max(0, now - envelope.updatedAt)
-  const snapshot = structuredClone(envelope.snapshot)
-  const current = snapshot.currentRound
-
-  current.phaseElapsedMs += elapsed
-  if (current.phase === 'running') {
-    current.multiplier = formatMultiplier(
-      computeMultiplierCenti(current.phaseElapsedMs),
-    )
-  }
-
-  if (snapshot.nextRound?.phase === 'betting') {
-    snapshot.nextRound.phaseElapsedMs += elapsed
-  }
-
-  return snapshot
-}
-
-function phaseElapsed(row: CrashRoundRow) {
-  const now = Date.now()
-  if (row.phase === 'running' && row.runningAt) {
-    return Math.max(0, now - row.runningAt.getTime())
-  }
-  if (row.phase === 'crashed' && row.crashedAt) {
-    return Math.max(0, now - row.crashedAt.getTime())
-  }
-  if (row.phase === 'betting' && row.startedAt) {
-    return Math.max(0, now - row.startedAt.getTime())
-  }
-  return 0
-}
+const SWEEP_INTERVAL_TICKS = 100
 
 export class CrashRuntime {
   private readonly engine = new CrashEngine()
@@ -110,6 +54,7 @@ export class CrashRuntime {
   private lastPublishedPhase: CrashPhase | null = null
   private subscriber: Redis | null = null
   private started = false
+  private sweepCounter = 0
   private readonly config: AppConfig
   private readonly db: Db
   private readonly logger: FastifyBaseLogger
@@ -188,8 +133,19 @@ export class CrashRuntime {
 
     const raw = await this.redis.get(SNAPSHOT_KEY)
     if (raw) {
-      const envelope = JSON.parse(raw) as SnapshotEnvelope
-      return extrapolateSnapshot(envelope)
+      // The cached snapshot is written by whichever instance currently leads;
+      // a version skew or truncated value must fall back to the database instead
+      // of being spread into the response unchecked.
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        const envelope = SnapshotEnvelopeSchema.safeParse(parsed)
+        if (envelope.success) {
+          return extrapolateSnapshot(envelope.data)
+        }
+        this.logger.warn('Discarded malformed crash snapshot from Redis')
+      } catch {
+        this.logger.warn('Discarded unparsable crash snapshot from Redis')
+      }
     }
 
     return this.buildSnapshotFromDatabase()
@@ -210,9 +166,7 @@ export class CrashRuntime {
     ) {
       return { id: snapshot.nextRound.id, isNextRound: true }
     }
-    throw Object.assign(new Error('Crash betting is temporarily unavailable'), {
-      statusCode: 409,
-    })
+    throw conflict('Crash betting is temporarily unavailable')
   }
 
   async notifyBetsChanged(roundId: string) {
@@ -259,9 +213,37 @@ export class CrashRuntime {
       if (events.length > 0) {
         await this.persistSnapshot()
       }
+      if (this.sweepCounter % SWEEP_INTERVAL_TICKS === 0) {
+        await this.sweepStrandedBets()
+      }
+      this.sweepCounter += 1
     } catch (error) {
+      // A failed tick used to be logged and dropped, leaving the round marked
+      // crashed while its bets stayed `active`. Retry the settlement instead.
       this.logger.error({ err: error }, 'Crash tick failed')
+      try {
+        await this.recoverCrashedRound()
+      } catch (recoveryError) {
+        this.logger.error({ err: recoveryError }, 'Crash round recovery failed')
+      }
     }
+  }
+
+  /**
+   * Re-drives settlement for the in-memory round when the crash event handler
+   * threw. Settlement is idempotent, so replaying it is safe.
+   */
+  private async recoverCrashedRound() {
+    const round = this.currentRound
+    if (!round || round.phase !== 'crashed' || round.crashPointCenti === null) {
+      return
+    }
+    await this.settleRoundLoses(
+      round.id,
+      round.crashPointCenti,
+      decryptSeed(round.serverSeed, this.config),
+    )
+    await this.persistSnapshot()
   }
 
   private async handleEvent(event: ReturnType<CrashEngine['tick']>[number]) {
@@ -510,6 +492,73 @@ export class CrashRuntime {
     await this.persistSnapshot()
   }
 
+  /**
+   * Marks the round as crashed and settles every bet still `active` for it.
+   * Idempotent: the round update and the ledger settlements can be replayed, so
+   * this is safe to use as the recovery path when a previous attempt failed.
+   */
+  private async settleRoundLoses(
+    roundId: string,
+    crashPointCenti: number,
+    serverSeed: string,
+  ) {
+    const gameId = await this.crashGameId()
+    return this.db.transaction(async (tx) => {
+      await advisoryLock(tx, LOCK_KEYS.crashRound(roundId))
+      await tx
+        .update(schema.crashRound)
+        .set({
+          crashPointCenti,
+          crashedAt: new Date(),
+          phase: 'crashed',
+          serverSeed: encryptSeed(serverSeed, this.config),
+        })
+        .where(eq(schema.crashRound.id, roundId))
+      return settleActiveBets(tx, gameId, roundId)
+    })
+  }
+
+  /**
+   * Recovery path for bets stranded behind a crashed round: either the crash
+   * settlement transaction failed mid-flight, or the process died after the
+   * round was marked crashed but before the bets were settled. Without this the
+   * player's stake stays locked forever because no later event references the
+   * old round.
+   */
+  private async sweepStrandedBets() {
+    const gameId = await this.crashGameId()
+    const stranded = await this.db
+      .select({
+        roundId: sql<string>`${schema.gameBet.result} ->> 'roundId'`,
+      })
+      .from(schema.gameBet)
+      .innerJoin(
+        schema.crashRound,
+        sql`${schema.crashRound.id} = ${schema.gameBet.result} ->> 'roundId'`,
+      )
+      .where(
+        and(
+          eq(schema.gameBet.gameId, gameId),
+          eq(schema.gameBet.status, 'active'),
+          eq(schema.crashRound.phase, 'crashed'),
+        ),
+      )
+      .limit(5)
+    for (const row of stranded) {
+      const settled = await this.db.transaction(async (tx) => {
+        await advisoryLock(tx, LOCK_KEYS.crashRound(row.roundId))
+        return settleActiveBets(tx, gameId, row.roundId)
+      })
+      this.logger.warn(
+        { bets: settled.length, roundId: row.roundId },
+        'Settled crash bets stranded behind a crashed round',
+      )
+      await Promise.all(
+        settled.map((bet) => this.publishWallet(bet.userId, bet.currency)),
+      )
+    }
+  }
+
   private async onRoundCrashed(
     roundId: string,
     crashPointCenti: number,
@@ -519,59 +568,11 @@ export class CrashRuntime {
       return
     }
     const now = new Date()
-    const gameId = await this.crashGameId()
-    const lostBets = await this.db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`crash-round:${roundId}`}, 0))`,
-      )
-      await tx
-        .update(schema.crashRound)
-        .set({
-          crashPointCenti,
-          crashedAt: now,
-          phase: 'crashed',
-          serverSeed: encryptSeed(serverSeed, this.config),
-        })
-        .where(eq(schema.crashRound.id, roundId))
-
-      const activeBets = await tx
-        .select()
-        .from(schema.gameBet)
-        .where(
-          and(
-            eq(schema.gameBet.gameId, gameId),
-            eq(schema.gameBet.status, 'active'),
-            sql`${schema.gameBet.result} ->> 'roundId' = ${roundId}`,
-          ),
-        )
-        .for('update')
-
-      for (const bet of activeBets) {
-        // One transaction/connection serializes the loss settlements.
-        await settleLockInTransaction(tx, {
-          idempotencyKey: `${bet.id}:lost`,
-          lockedAmount: bet.amount,
-          payout: 0n,
-          reference: {
-            referenceId: bet.id,
-            referenceType: WALLET_REFERENCES.crashLoss,
-          },
-          walletId: bet.walletId,
-        })
-      }
-      if (activeBets.length > 0) {
-        await tx
-          .update(schema.gameBet)
-          .set({ payout: 0n, status: 'lost' })
-          .where(
-            inArray(
-              schema.gameBet.id,
-              activeBets.map((bet) => bet.id),
-            ),
-          )
-      }
-      return activeBets
-    })
+    const lostBets = await this.settleRoundLoses(
+      roundId,
+      crashPointCenti,
+      serverSeed,
+    )
 
     this.currentRound = {
       ...this.currentRound,
@@ -670,9 +671,7 @@ export class CrashRuntime {
         : crashed) ??
       rows[0]
     if (!current) {
-      throw Object.assign(new Error('Crash round is not ready'), {
-        statusCode: 503,
-      })
+      throw serviceUnavailable('Crash round is not ready')
     }
     let next: CrashRoundRow | null = null
     if (current !== pending) {
@@ -700,7 +699,9 @@ export class CrashRuntime {
     }
 
     return {
-      bets: this.roundBets.get(row.id) ?? (await this.loadRoundBets(row.id)),
+      bets:
+        this.roundBets.get(row.id) ??
+        (await loadRoundBets(this.db, row.id, await this.crashGameId())),
       clientSeed: row.clientSeed,
       crashPoint:
         phase === 'crashed' && row.crashPointCenti !== null
@@ -725,56 +726,10 @@ export class CrashRuntime {
       await this.redis.publish(INTERNAL_REFRESH_CHANNEL, roundId)
       return
     }
-    this.roundBets.set(roundId, await this.loadRoundBets(roundId))
-  }
-
-  private async loadRoundBets(roundId: string): Promise<PublicRoundBet[]> {
-    const gameId = await this.crashGameId()
-    const bets = await this.db.query.gameBet.findMany({
-      columns: {
-        amount: true,
-        currency: true,
-        status: true,
-        userId: true,
-      },
-      where: and(
-        eq(schema.gameBet.gameId, gameId),
-        sql`${schema.gameBet.result} ->> 'roundId' = ${roundId}`,
-      ),
-    })
-    const codes = [...new Set(bets.map((bet) => bet.currency))]
-    const currencies = codes.length
-      ? await this.db
-          .select()
-          .from(schema.currency)
-          .where(inArray(schema.currency.code, codes))
-      : []
-    const decimals = new Map(
-      currencies.map((currency) => [currency.code, currency.decimals]),
+    this.roundBets.set(
+      roundId,
+      await loadRoundBets(this.db, roundId, await this.crashGameId()),
     )
-
-    return bets.flatMap((bet) => {
-      if (bet.status === 'cancelled') {
-        return []
-      }
-      const scale = decimals.get(bet.currency)
-      if (scale === undefined) {
-        return []
-      }
-      let status: 'active' | 'cashed_out' | 'lost' = 'lost'
-      if (bet.status === 'active') {
-        status = 'active'
-      } else if (bet.status === 'cashed_out') {
-        status = 'cashed_out'
-      }
-      return [
-        {
-          amount: formatAmount(bet.amount, scale),
-          status,
-          userId: bet.userId,
-        },
-      ]
-    })
   }
 
   private async persistSnapshot() {

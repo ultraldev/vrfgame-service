@@ -1,18 +1,17 @@
 import * as z from 'zod'
 
+import {
+  BaseGameBetInput,
+  createActiveSeedSchema,
+  createRevealedSeedSchema,
+  GameHistoryQuery,
+} from '@/modules/game/shared-schema'
+
 import { DICE_DIRECTIONS, DICE_MAX_TARGET, DICE_MIN_TARGET } from './util'
 
 const Direction = z.enum(DICE_DIRECTIONS)
 
-export const DiceBetInput = z.object({
-  amount: z
-    .string()
-    .trim()
-    .min(1)
-    .max(64)
-    .regex(/^\d+(?:\.\d+)?$/u),
-  clientSeed: z.string().trim().min(1).max(128),
-  currency: z.string().trim().min(1).max(16).optional(),
+export const DiceBetInput = BaseGameBetInput.extend({
   direction: Direction,
   target: z.number().int().min(DICE_MIN_TARGET).max(DICE_MAX_TARGET),
 })
@@ -28,39 +27,20 @@ export const DiceBetResultSchema = z.object({
 
 export type DiceBetResult = z.infer<typeof DiceBetResultSchema>
 
-export const DiceBetHeaders = z.object({
-  'idempotency-key': z.string().trim().min(1).max(128),
-})
+export { IdempotencyHeaders as DiceBetHeaders } from '@/lib/schemas'
 
-export const DiceHistoryQuery = z.object({
-  cursor: z.string().trim().min(1).max(512).optional(),
-  limit: z.coerce.number().int().min(1).max(100).default(20),
-})
+export const DiceHistoryQuery = GameHistoryQuery
 
 export type DiceHistoryFilters = z.infer<typeof DiceHistoryQuery>
 
-export const DiceBetParams = z.object({
-  betId: z.uuid(),
-})
+export { GameBetParams as DiceBetParams } from '@/modules/game/shared-schema'
 
-const ActiveSeed = z.object({
-  nextNonce: z.number().int().nonnegative(),
-  seedId: z.string(),
-  serverSeedHash: z.string(),
-})
-
-const RevealedSeed = z.object({
-  nonce: z.number().int().nonnegative(),
-  seedId: z.string(),
-  serverSeed: z.string(),
-  serverSeedHash: z.string(),
-})
-
-export const DiceActiveSeed = ActiveSeed
+export const DiceActiveSeed = createActiveSeedSchema()
+const DiceRevealedSeed = createRevealedSeedSchema()
 
 export const DiceSeedRotation = z.object({
-  active: ActiveSeed,
-  revealed: RevealedSeed,
+  active: DiceActiveSeed,
+  revealed: DiceRevealedSeed,
 })
 
 export const DiceBet = z.object({
@@ -100,7 +80,7 @@ export const DiceVerification = z.object({
 })
 
 z.globalRegistry.add(DiceActiveSeed, { id: 'DiceActiveSeed' })
-z.globalRegistry.add(RevealedSeed, { id: 'DiceRevealedSeed' })
+z.globalRegistry.add(DiceRevealedSeed, { id: 'DiceRevealedSeed' })
 z.globalRegistry.add(DiceSeedRotation, { id: 'DiceSeedRotation' })
 z.globalRegistry.add(DiceBet, { id: 'DiceBet' })
 z.globalRegistry.add(DiceBetList, { id: 'DiceBetList' })

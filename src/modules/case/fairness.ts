@@ -1,11 +1,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 
-import { httpErrors } from '@fastify/sensible'
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import type { AppConfig } from '@/lib/config'
+import { notFound } from '@/lib/domain-errors'
+import { advisoryLock, LOCK_KEYS } from '@/lib/locks'
 import { decryptSeed, encryptSeed } from '@/lib/seed-cipher'
 import type { WalletTransaction } from '@/modules/wallet/ledger'
 
@@ -14,9 +15,7 @@ function hashServerSeed(serverSeed: string) {
 }
 
 function lockUserSeed(tx: WalletTransaction, userId: string) {
-  return tx.execute(
-    sql`select pg_advisory_xact_lock(hashtextextended(${`case-fairness:${userId}`}, 0))`,
-  )
+  return advisoryLock(tx, LOCK_KEYS.caseFairness(userId))
 }
 
 async function createActiveSeed(
@@ -65,7 +64,7 @@ export async function getOrCreateCaseSeed(
   }
 }
 
-export async function consumeCaseNonce(
+export async function consumeCaseNonceInTransaction(
   tx: WalletTransaction,
   config: AppConfig,
   userId: string,
@@ -114,7 +113,7 @@ export function rotateCaseSeed(db: Db, config: AppConfig, userId: string) {
       )
       .for('update')
     if (!active) {
-      throw httpErrors.notFound('No active case seed found')
+      throw notFound('No active case seed found')
     }
 
     const [revealed] = await tx
@@ -148,7 +147,7 @@ export async function requireCaseSeed(db: Db, seedId: string) {
     where: eq(schema.caseFairnessSeed.id, seedId),
   })
   if (!seed) {
-    throw httpErrors.notFound('Case seed not found')
+    throw notFound('Case seed not found')
   }
   return seed
 }

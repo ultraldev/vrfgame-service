@@ -2,7 +2,7 @@ import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
-import { Failure } from '@/lib/schemas'
+import { resourceFailures } from '@/lib/schemas'
 
 import {
   DiceActiveSeed,
@@ -24,21 +24,9 @@ import {
 } from './service'
 
 const PREFIX = `${API_PREFIX}/games/dice`
-const failures = {
-  400: Failure,
-  401: Failure,
-  403: Failure,
-  404: Failure,
-  409: Failure,
-  500: Failure,
-  503: Failure,
-}
+const failures = resourceFailures
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
@@ -68,7 +56,7 @@ function routes(
       operationId: 'rotateDiceSeed',
       response: { 201: DiceSeedRotation, ...failures },
     },
-    url: `${PREFIX}/seeds/rotate`,
+    url: `${PREFIX}/seeds/rotations`,
   })
 
   app.route({
@@ -100,7 +88,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listDiceBets',
+      operationId: 'getDiceBets',
       querystring: DiceHistoryQuery,
       response: { 200: DiceBetList, ...failures },
     },
@@ -124,9 +112,8 @@ function routes(
       params: DiceBetParams,
       response: { 200: DiceVerification, ...failures },
     },
-    url: `${PREFIX}/bets/:betId/verify`,
+    url: `${PREFIX}/bets/:betId/verification`,
   })
-  done()
 }
 
 export default routes

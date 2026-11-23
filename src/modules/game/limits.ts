@@ -1,10 +1,10 @@
-import { httpErrors } from '@fastify/sensible'
 import { and, eq } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import type { AppConfig } from '@/lib/config'
-import { parseAmount } from '@/lib/money'
+import { badRequest, serviceUnavailable } from '@/lib/domain-errors'
+import { capAmount, parseAmount } from '@/lib/money'
 
 const DEFAULT_MIN_BET = '0.01'
 const DEFAULT_MAX_BET = '1000000'
@@ -19,9 +19,7 @@ export function assertBettingCurrency(
   active: typeof schema.currency.$inferSelect,
 ) {
   if (!active.enabled || !active.bettingEnabled || !active.walletEnabled) {
-    throw httpErrors.badRequest(
-      `Currency does not support betting: ${active.code}`,
-    )
+    throw badRequest(`Currency does not support betting: ${active.code}`)
   }
 }
 
@@ -29,11 +27,8 @@ function configuredAmount(value: string, decimals: number, name: string) {
   try {
     return parseAmount(value, decimals)
   } catch {
-    throw Object.assign(
-      new Error(
-        `${name} is not valid for a currency with ${decimals} decimals`,
-      ),
-      { statusCode: 503 },
+    throw serviceUnavailable(
+      `${name} is not valid for a currency with ${decimals} decimals`,
     )
   }
 }
@@ -41,14 +36,10 @@ function configuredAmount(value: string, decimals: number, name: string) {
 function assertValidBetLimits(limits: BetLimits) {
   const { maxBet, maxPayout, minBet } = limits
   if (minBet <= 0n || maxBet < minBet) {
-    throw Object.assign(new Error('Invalid configured bet limits'), {
-      statusCode: 503,
-    })
+    throw serviceUnavailable('Invalid configured bet limits')
   }
   if (maxPayout !== null && maxPayout <= 0n) {
-    throw Object.assign(new Error('Invalid configured payout limit'), {
-      statusCode: 503,
-    })
+    throw serviceUnavailable('Invalid configured payout limit')
   }
 }
 
@@ -104,12 +95,10 @@ export async function getBetLimits(
 
 export function assertBetAmount(amount: bigint, limits: BetLimits) {
   if (amount < limits.minBet || amount > limits.maxBet) {
-    throw Object.assign(new Error('Bet amount is outside configured limits'), {
-      statusCode: 400,
-    })
+    throw badRequest('Bet amount is outside configured limits')
   }
 }
 
 export function capPayout(payout: bigint, maxPayout: bigint | null) {
-  return maxPayout !== null && payout > maxPayout ? maxPayout : payout
+  return capAmount(payout, maxPayout)
 }

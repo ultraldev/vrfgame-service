@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify'
 
+import { notFound } from '@/lib/domain-errors'
 import type { AppSocket } from '@/lib/socket'
 import {
   checkSocketRateLimit,
@@ -41,7 +42,8 @@ export function registerCrashSocket(fastify: FastifyInstance) {
 
     client.on(SOCKET_EVENTS.bet, async (body: unknown, ack: Ack) => {
       try {
-        const user = requireSocketSession(client).user
+        const session = await requireSocketSession(fastify, client)
+        const user = session.user
         if (
           !(await checkSocketRateLimit(fastify, `crash:bet:${user.id}`, 10))
         ) {
@@ -80,7 +82,8 @@ export function registerCrashSocket(fastify: FastifyInstance) {
 
     client.on(SOCKET_EVENTS.cancel, async (_body: unknown, ack: Ack) => {
       try {
-        const user = requireSocketSession(client).user
+        const session = await requireSocketSession(fastify, client)
+        const user = session.user
         if (
           !(await checkSocketRateLimit(fastify, `crash:cancel:${user.id}`, 20))
         ) {
@@ -104,7 +107,8 @@ export function registerCrashSocket(fastify: FastifyInstance) {
 
     client.on(SOCKET_EVENTS.cashout, async (_body: unknown, ack: Ack) => {
       try {
-        const user = requireSocketSession(client).user
+        const session = await requireSocketSession(fastify, client)
+        const user = session.user
         if (
           !(await checkSocketRateLimit(fastify, `crash:cashout:${user.id}`, 20))
         ) {
@@ -127,9 +131,7 @@ export function registerCrashSocket(fastify: FastifyInstance) {
             ),
         })
         if (!bet) {
-          throw Object.assign(new Error('No active crash bet found'), {
-            statusCode: 404,
-          })
+          throw notFound('No active crash bet found')
         }
         ack({
           data: await cashOutCrashBet(

@@ -1,21 +1,23 @@
-import { httpErrors } from '@fastify/sensible'
-import { and, desc, eq, inArray, lt, or } from 'drizzle-orm'
-import type { SQL } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import type { AppConfig } from '@/lib/config'
 import { currency as findCurrency } from '@/lib/currency'
-import { decodeCursor, encodeCursor } from '@/lib/cursor'
-import { formatAmount, parseAmount } from '@/lib/money'
+import { notFound } from '@/lib/domain-errors'
+import { parseAmount } from '@/lib/money'
 import { decryptSeed } from '@/lib/seed-cipher'
+import { parseStored } from '@/lib/stored'
 import { hashGameBetRequest, placeSingleShotBet } from '@/modules/game/bets'
-import {
-  getOrCreateActiveSeed,
-  getSeedById,
-  rotateSeed,
-} from '@/modules/game/fairness'
+import { getSeedById } from '@/modules/game/fairness'
 import { clampRtpBps, DEFAULT_GAME_RTP_BPS } from '@/modules/game/rtp'
+import { getActiveGame } from '@/modules/game/service'
+import {
+  gameBetResponseBase,
+  gameSeedOperations,
+  listGameBets,
+  revealVerification,
+} from '@/modules/game/single-shot'
 import { multiplierDetails } from '@/modules/game/util'
 import { WALLET_REFERENCES } from '@/modules/wallet/util'
 
@@ -32,71 +34,39 @@ import {
 } from './util'
 
 const WHEEL_SLUG = 'wheel'
-const BET_SETTLED_STATUS = 'settled'
 
 interface WheelBetInput extends WheelBetRequest {
   idempotencyKey: string
 }
 
-async function requireWheelGame(db: Db) {
-  const game = await db.query.game.findFirst({
-    columns: { id: true, rtp: true },
-    where: and(
-      eq(schema.game.slug, WHEEL_SLUG),
-      eq(schema.game.status, 'active'),
-    ),
-  })
-  if (!game) {
-    throw httpErrors.notFound('Wheel game not found')
-  }
-  return game
-}
+const wheelSeeds = gameSeedOperations(WHEEL_SLUG, 'Wheel')
 
 function betResponse(
   bet: typeof schema.gameBet.$inferSelect,
   decimals: number,
   balanceAfter?: bigint,
 ): WheelBetResponse {
-  if (bet.status !== BET_SETTLED_STATUS) {
-    throw new Error(`Unsupported wheel bet status: ${bet.status}`)
-  }
-
-  const result = WheelBetResultSchema.parse(bet.result)
+  const result = parseStored(
+    WheelBetResultSchema,
+    bet.result,
+    'game_bet.result',
+    bet.id,
+  )
   return {
-    amount: formatAmount(bet.amount, decimals),
-    balanceAfter:
-      balanceAfter === undefined ? null : formatAmount(balanceAfter, decimals),
-    clientSeed: bet.clientSeed,
-    createdAt: bet.createdAt.toISOString(),
-    currency: bet.currency,
-    id: bet.id,
-    nonce: bet.nonce,
-    payout: formatAmount(bet.payout, decimals),
+    ...gameBetResponseBase(bet, decimals, balanceAfter, 'wheel'),
     risk: result.risk,
     segmentIndex: result.segmentIndex,
     segments: result.segments,
-    status: 'settled',
-    won: bet.payout > bet.amount,
     ...multiplierDetails(bet.amount, bet.payout, result.multiplierCenti),
   }
 }
 
-export async function getWheelActiveSeed(
-  db: Db,
-  config: AppConfig,
-  userId: string,
-) {
-  const game = await requireWheelGame(db)
-  return getOrCreateActiveSeed(db, config, userId, game.id)
+export function getWheelActiveSeed(db: Db, config: AppConfig, userId: string) {
+  return wheelSeeds.active(db, config, userId)
 }
 
-export async function rotateWheelSeed(
-  db: Db,
-  config: AppConfig,
-  userId: string,
-) {
-  const game = await requireWheelGame(db)
-  return rotateSeed(db, config, userId, game.id)
+export function rotateWheelSeed(db: Db, config: AppConfig, userId: string) {
+  return wheelSeeds.rotate(db, config, userId)
 }
 
 export async function placeWheelBet(
@@ -106,7 +76,7 @@ export async function placeWheelBet(
   input: WheelBetInput,
 ) {
   const [game, active] = await Promise.all([
-    requireWheelGame(db),
+    getActiveGame(db, WHEEL_SLUG, 'Wheel'),
     findCurrency(db, input.currency),
   ])
   const amount = parseAmount(input.amount, active.decimals)
@@ -170,62 +140,8 @@ export async function listWheelBets(
   userId: string,
   query: WheelHistoryFilters,
 ) {
-  const game = await requireWheelGame(db)
-  const filters: SQL[] = [
-    eq(schema.gameBet.userId, userId),
-    eq(schema.gameBet.gameId, game.id),
-    eq(schema.gameBet.status, BET_SETTLED_STATUS),
-  ]
-
-  if (query.cursor) {
-    const cursor = decodeCursor(query.cursor)
-    const createdAt = new Date(cursor.createdAt)
-    const condition = or(
-      lt(schema.gameBet.createdAt, createdAt),
-      and(
-        eq(schema.gameBet.createdAt, createdAt),
-        lt(schema.gameBet.id, cursor.id),
-      ),
-    )
-    if (condition) {
-      filters.push(condition)
-    }
-  }
-
-  const rows = await db.query.gameBet.findMany({
-    limit: query.limit + 1,
-    orderBy: [desc(schema.gameBet.createdAt), desc(schema.gameBet.id)],
-    where: and(...filters),
-  })
-  const page = rows.slice(0, query.limit)
-  const codes = [...new Set(page.map((bet) => bet.currency))]
-  const currencies = codes.length
-    ? await db
-        .select()
-        .from(schema.currency)
-        .where(inArray(schema.currency.code, codes))
-    : []
-  const decimals = new Map(
-    currencies.map((currency) => [currency.code, currency.decimals]),
-  )
-  const last = page.at(-1)
-
-  return {
-    items: page.map((bet) => {
-      const scale = decimals.get(bet.currency)
-      if (scale === undefined) {
-        throw new Error(`Currency missing for wheel bet ${bet.id}`)
-      }
-      return betResponse(bet, scale)
-    }),
-    nextCursor:
-      rows.length > query.limit && last
-        ? encodeCursor({
-            createdAt: last.createdAt.toISOString(),
-            id: last.id,
-          })
-        : null,
-  }
+  const game = await getActiveGame(db, WHEEL_SLUG, 'Wheel')
+  return listGameBets(db, userId, game.id, query, betResponse)
 }
 
 export async function verifyWheelBet(
@@ -234,7 +150,7 @@ export async function verifyWheelBet(
   userId: string,
   betId: string,
 ) {
-  const game = await requireWheelGame(db)
+  const game = await getActiveGame(db, WHEEL_SLUG, 'Wheel')
   const bet = await db.query.gameBet.findFirst({
     where: and(
       eq(schema.gameBet.id, betId),
@@ -243,16 +159,22 @@ export async function verifyWheelBet(
     ),
   })
   if (!bet) {
-    throw httpErrors.notFound('Bet not found')
+    throw notFound('Bet not found')
   }
 
-  const result = WheelBetResultSchema.parse(bet.result)
+  const result = parseStored(
+    WheelBetResultSchema,
+    bet.result,
+    'game_bet.result',
+    bet.id,
+  )
   const seed = await getSeedById(db, bet.seedId)
   const expectedSegmentIndex = generateWheelSegment(
     decryptSeed(seed.serverSeed, config),
     bet.clientSeed,
     bet.nonce,
     result.segments,
+    bet.fairnessAlgorithmVersion,
   )
   const base = {
     betId: bet.id,
@@ -266,17 +188,5 @@ export async function verifyWheelBet(
     valid: expectedSegmentIndex === result.segmentIndex,
   }
 
-  if (seed.status !== 'revealed') {
-    return {
-      ...base,
-      message: 'Server seed is not revealed yet',
-      serverSeed: null,
-    }
-  }
-
-  return {
-    ...base,
-    message: 'Verification data is complete',
-    serverSeed: decryptSeed(seed.serverSeed, config),
-  }
+  return revealVerification(seed, config, base)
 }

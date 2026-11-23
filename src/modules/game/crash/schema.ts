@@ -27,9 +27,7 @@ export const CrashSocketBetInput = CrashBetInput.extend({
 export type CrashBetRequest = z.infer<typeof CrashBetInput>
 export type CrashSocketBetRequest = z.infer<typeof CrashSocketBetInput>
 
-export const CrashBetHeaders = z.object({
-  'idempotency-key': z.string().trim().min(1).max(128),
-})
+export { IdempotencyHeaders as CrashBetHeaders } from '@/lib/schemas'
 
 export const CrashBetParams = z.object({
   betId: z.uuid(),

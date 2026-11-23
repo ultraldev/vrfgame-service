@@ -1,9 +1,9 @@
-import { httpErrors } from '@fastify/sensible'
 import { and, asc, desc, eq, ilike, inArray, isNull, or } from 'drizzle-orm'
 import type { SQL } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
+import { notFound } from '@/lib/domain-errors'
 
 import type { GameListFilters, RecentGameFilters } from './schema'
 import {
@@ -102,14 +102,27 @@ function activeGames(db: Db, gameIds: string[]) {
   })
 }
 
-async function requireGame(db: Db, slug: string) {
+export async function getActiveGame(db: Db, slug: string, label = 'Game') {
+  const game = await db.query.game.findFirst({
+    columns: { id: true, rtp: true },
+    where: and(eq(schema.game.slug, slug), eq(schema.game.status, 'active')),
+  })
+
+  if (!game) {
+    throw notFound(`${label} game not found`)
+  }
+
+  return game
+}
+
+async function requireDetailedGame(db: Db, slug: string) {
   const game = await db.query.game.findFirst({
     where: and(eq(schema.game.slug, slug), eq(schema.game.status, 'active')),
     with: { assets: true, provider: true },
   })
 
   if (!game) {
-    throw httpErrors.notFound('Game not found')
+    throw notFound('Game not found')
   }
 
   return game
@@ -189,7 +202,7 @@ export async function listGames(
 }
 
 export async function getGame(db: Db, slug: string, userId?: string) {
-  const game = await requireGame(db, slug)
+  const game = await requireDetailedGame(db, slug)
   const favorite = userId
     ? await db.query.userFavoriteGame.findFirst({
         where: and(
@@ -268,7 +281,7 @@ export async function listRecentGames(
 }
 
 export async function addFavoriteGame(db: Db, userId: string, slug: string) {
-  const game = await requireGame(db, slug)
+  const game = await requireDetailedGame(db, slug)
   await db
     .insert(schema.userFavoriteGame)
     .values({ gameId: game.id, userId })
@@ -278,7 +291,7 @@ export async function addFavoriteGame(db: Db, userId: string, slug: string) {
 }
 
 export async function removeFavoriteGame(db: Db, userId: string, slug: string) {
-  const game = await requireGame(db, slug)
+  const game = await requireDetailedGame(db, slug)
   await db
     .delete(schema.userFavoriteGame)
     .where(
@@ -292,7 +305,7 @@ export async function removeFavoriteGame(db: Db, userId: string, slug: string) {
 }
 
 export async function recordGamePlay(db: Db, userId: string, slug: string) {
-  const game = await requireGame(db, slug)
+  const game = await requireDetailedGame(db, slug)
   const playedAt = new Date()
   await db
     .insert(schema.userRecentGame)

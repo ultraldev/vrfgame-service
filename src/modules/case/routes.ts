@@ -2,7 +2,7 @@ import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
-import { Failure } from '@/lib/schemas'
+import { Failure, resourceFailures } from '@/lib/schemas'
 import {
   getActiveCaseSeed,
   getCrate,
@@ -34,15 +34,7 @@ import {
 } from './schema'
 
 const PREFIX = API_PREFIX
-const failures = {
-  400: Failure,
-  401: Failure,
-  403: Failure,
-  404: Failure,
-  409: Failure,
-  500: Failure,
-  503: Failure,
-}
+const failures = resourceFailures
 const publicFailures = {
   400: Failure,
   403: Failure,
@@ -51,22 +43,18 @@ const publicFailures = {
   503: Failure,
 }
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
     handler: (request) => listCrates(fastify.db, request.query),
     method: 'GET',
     schema: {
-      operationId: 'listCrates',
+      operationId: 'getCases',
       querystring: CrateListQuery,
       response: { 200: CrateList, ...publicFailures },
     },
-    url: `${PREFIX}/crates`,
+    url: `${PREFIX}/cases`,
   })
 
   app.route({
@@ -74,12 +62,12 @@ function routes(
       getCrate(fastify.db, request.params.slug, request.query.currency),
     method: 'GET',
     schema: {
-      operationId: 'getCrate',
+      operationId: 'getCase',
       params: CrateParams,
       querystring: CrateDetailQuery,
       response: { 200: CrateDetail, ...publicFailures },
     },
-    url: `${PREFIX}/crates/:slug`,
+    url: `${PREFIX}/cases/:slug`,
   })
 
   app.route({
@@ -90,10 +78,10 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'getCaseActiveSeed',
+      operationId: 'getCaseSeed',
       response: { 200: CaseActiveSeed, ...failures },
     },
-    url: `${PREFIX}/case-seeds/active`,
+    url: `${PREFIX}/cases/seeds/active`,
   })
 
   app.route({
@@ -106,10 +94,10 @@ function routes(
     method: 'POST',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'rotateCaseSeed',
+      operationId: 'createCaseSeedRotation',
       response: { 201: CaseSeedRotation, ...failures },
     },
-    url: `${PREFIX}/case-seeds/rotate`,
+    url: `${PREFIX}/cases/seeds/rotations`,
   })
 
   app.route({
@@ -127,10 +115,10 @@ function routes(
     schema: {
       body: CaseOpenInput,
       headers: CaseOpenHeaders,
-      operationId: 'openCrate',
+      operationId: 'createOpening',
       response: { 201: CaseOpen, ...failures },
     },
-    url: `${PREFIX}/case-opens`,
+    url: `${PREFIX}/openings`,
   })
 
   app.route({
@@ -148,10 +136,10 @@ function routes(
     schema: {
       body: CaseOpenBatchInput,
       headers: CaseOpenHeaders,
-      operationId: 'openCrateBatch',
+      operationId: 'createOpeningBatch',
       response: { 201: CaseOpenBatch, ...failures },
     },
-    url: `${PREFIX}/case-opens/batch`,
+    url: `${PREFIX}/openings/batches`,
   })
 
   app.route({
@@ -162,11 +150,11 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listCaseOpens',
+      operationId: 'getOpenings',
       querystring: CaseHistoryQuery,
       response: { 200: CaseOpenList, ...failures },
     },
-    url: `${PREFIX}/case-opens`,
+    url: `${PREFIX}/openings`,
   })
 
   app.route({
@@ -176,19 +164,18 @@ function routes(
         fastify.db,
         fastify.config,
         user.id,
-        request.params.openId,
+        request.params.openingId,
       )
     },
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'verifyCaseOpen',
+      operationId: 'verifyOpening',
       params: CaseOpenParams,
       response: { 200: CaseVerification, ...failures },
     },
-    url: `${PREFIX}/case-opens/:openId/verify`,
+    url: `${PREFIX}/openings/:openingId/verification`,
   })
-  done()
 }
 
 export default routes

@@ -48,11 +48,7 @@ const protectedDetailFailures = {
   404: Failure,
 }
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
@@ -61,7 +57,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.optional,
     schema: {
-      operationId: 'listGames',
+      operationId: 'getGames',
       querystring: GameListQuery,
       response: { 200: GameList, ...publicFailures },
     },
@@ -76,7 +72,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listFavoriteGames',
+      operationId: 'getFavoriteGames',
       response: { 200: FavoriteGameList, ...protectedFailures },
     },
     url: `${PREFIX}/favorites`,
@@ -90,7 +86,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listRecentGames',
+      operationId: 'getRecentGames',
       querystring: RecentGameQuery,
       response: { 200: RecentGameList, ...protectedFailures },
     },
@@ -122,7 +118,7 @@ function routes(
       params: GameParams,
       response: { 200: FavoriteStatus, ...protectedDetailFailures },
     },
-    url: `${PREFIX}/:slug/favorite`,
+    url: `${PREFIX}/favorites/:slug`,
   })
 
   app.route({
@@ -137,7 +133,7 @@ function routes(
       params: GameParams,
       response: { 200: FavoriteStatus, ...protectedDetailFailures },
     },
-    url: `${PREFIX}/:slug/favorite`,
+    url: `${PREFIX}/favorites/:slug`,
   })
 
   app.route({
@@ -148,14 +144,12 @@ function routes(
     method: 'POST',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'recordGamePlay',
+      operationId: 'createGamePlay',
       params: GameParams,
       response: { 200: GamePlayReceipt, ...protectedDetailFailures },
     },
     url: `${PREFIX}/:slug/plays`,
   })
-
-  done()
 }
 
 export default routes

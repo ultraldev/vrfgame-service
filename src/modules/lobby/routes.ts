@@ -2,23 +2,15 @@ import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
-import { Failure } from '@/lib/schemas'
+import { publicFailures } from '@/lib/schemas'
 
 import { Crates, Games, Lobby, Query, Raffles } from './schema'
 import { listCrates, listGames, listRaffle, lobby } from './service'
 
 const PREFIX = `${API_PREFIX}/lobby`
-const failures = {
-  400: Failure,
-  500: Failure,
-  503: Failure,
-}
+const failures = publicFailures
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
@@ -26,7 +18,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.optional,
     schema: {
-      operationId: 'lobby',
+      operationId: 'getLobby',
       querystring: Query,
       response: { 200: Lobby, ...failures },
     },
@@ -38,7 +30,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.optional,
     schema: {
-      operationId: 'lobbyGames',
+      operationId: 'getLobbyGames',
       response: { 200: Games, ...failures },
     },
     url: `${PREFIX}/games`,
@@ -49,10 +41,10 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.optional,
     schema: {
-      operationId: 'lobbyRaffle',
+      operationId: 'getLobbyRaffles',
       response: { 200: Raffles, ...failures },
     },
-    url: `${PREFIX}/raffle`,
+    url: `${PREFIX}/raffles`,
   })
 
   app.route({
@@ -60,13 +52,12 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.optional,
     schema: {
-      operationId: 'lobbyCrates',
+      operationId: 'getLobbyCases',
       querystring: Query,
       response: { 200: Crates, ...failures },
     },
-    url: `${PREFIX}/crates`,
+    url: `${PREFIX}/cases`,
   })
-  done()
 }
 
 export default routes

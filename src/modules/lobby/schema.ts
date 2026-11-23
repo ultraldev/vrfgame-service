@@ -14,14 +14,11 @@ const Game = z.object({
 })
 
 const Round = z.object({
-  botShares: z.number().int(),
   capacity: z.number().int(),
   currency: z.string(),
   earlyWindowSec: z.number().int(),
   endsAt: z.string(),
-  giftRemaining: z.number().int(),
   id: z.string(),
-  myGiftShares: z.number().int(),
   myOutcome: z.enum(['none', 'open', 'won', 'lost', 'voided']),
   myShares: z.number().int(),
   payoutAmount: z.string(),
@@ -30,7 +27,6 @@ const Round = z.object({
   serverSeedHash: z.string(),
   sharePrice: z.string(),
   sold: z.number().int(),
-  soldGift: z.number().int(),
   startsAt: z.string(),
   status: z.string(),
   tauBps: z.number().int(),

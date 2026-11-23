@@ -64,6 +64,8 @@ function baseTable(segments: WheelSegments, risk: WheelRisk) {
   )
 }
 
+/** Bounded memo; see the note in `plinko/util.ts` for why the cap matters. */
+const MULTIPLIER_CACHE_LIMIT = 512
 const multiplierCache = new Map<string, number[]>()
 
 export function getWheelMultipliers(
@@ -78,13 +80,50 @@ export function getWheelMultipliers(
   }
 
   const base = baseTable(segments, risk)
-  const currentRtp =
-    base.reduce((total, multiplierCenti) => total + multiplierCenti, 0) /
-    (segments * 100)
-  const scale = currentRtp > 0 ? rtpBps / 10_000 / currentRtp : 1
-  const table = base.map((multiplierCenti) =>
-    Math.max(0, Math.floor(multiplierCenti * scale)),
+  const baseSum = base.reduce(
+    (total, multiplierCenti) => total + multiplierCenti,
+    0,
   )
+  if (baseSum <= 0) {
+    if (multiplierCache.size >= MULTIPLIER_CACHE_LIMIT) {
+      multiplierCache.clear()
+    }
+    multiplierCache.set(key, base)
+    return base
+  }
+  // Every segment is equally likely, so the table's expected payout is
+  // `sum / (segments * 100)`. Solve for the target sum in integers instead of
+  // scaling floats: flooring each multiplier individually used to leave the
+  // table up to 30 bps short of the configured RTP.
+  const targetSum = Math.round((segments * rtpBps) / 100)
+  const table = base.map((multiplierCenti) =>
+    Math.max(0, Math.floor((multiplierCenti * targetSum) / baseSum)),
+  )
+  const residual =
+    targetSum -
+    table.reduce((total, multiplierCenti) => total + multiplierCenti, 0)
+  if (residual !== 0) {
+    // Absorb the rounding difference in the highest-paying group. Distributing
+    // it evenly across that group keeps equal segments equal, so the wheel
+    // stays visually uniform while its expected payout lands exactly on target.
+    const highest = Math.max(...table)
+    const jackpots = table
+      .map((multiplierCenti, index) => ({ index, multiplierCenti }))
+      .filter(({ multiplierCenti }) => multiplierCenti === highest)
+      .map(({ index }) => index)
+    if (jackpots.length > 0) {
+      const shares = Math.trunc(residual / jackpots.length)
+      const extra = residual - shares * jackpots.length
+      for (const [position, index] of jackpots.entries()) {
+        const delta =
+          shares + (position < Math.abs(extra) ? Math.sign(extra) : 0)
+        table[index] = Math.max(0, (table[index] ?? 0) + delta)
+      }
+    }
+  }
+  if (multiplierCache.size >= MULTIPLIER_CACHE_LIMIT) {
+    multiplierCache.clear()
+  }
   multiplierCache.set(key, table)
   return table
 }
@@ -107,8 +146,16 @@ export function generateWheelSegment(
   clientSeed: string,
   nonce: number,
   segments: WheelSegments,
+  algorithmVersion?: number,
 ) {
-  return pfRangedInt(serverSeed, clientSeed, nonce, 0, segments)
+  return pfRangedInt(
+    serverSeed,
+    clientSeed,
+    nonce,
+    0,
+    segments,
+    algorithmVersion,
+  )
 }
 
 export function calculateWheelPayout(amount: bigint, multiplierCenti: number) {
