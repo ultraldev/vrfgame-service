@@ -3,7 +3,7 @@ import type { SQL } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
-import { decodeCursor, encodeCursor } from '@/lib/cursor'
+import { decodeCursor, pageFromRows } from '@/lib/cursor'
 
 import type { FiatHistoryFilters } from './schema'
 
@@ -47,16 +47,9 @@ export async function listFiatOrders<T>(
     orderBy: [desc(schema.fiatOrder.createdAt), desc(schema.fiatOrder.id)],
     where: and(...filters),
   })
-  const page = rows.slice(0, query.limit)
-  const last = page.at(-1)
+  const { nextCursor, page } = pageFromRows(rows, query.limit)
   return {
     items: await Promise.all(page.map(map)),
-    nextCursor:
-      rows.length > query.limit && last
-        ? encodeCursor({
-            createdAt: last.createdAt.toISOString(),
-            id: last.id,
-          })
-        : null,
+    nextCursor,
   }
 }

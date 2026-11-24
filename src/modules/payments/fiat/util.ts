@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto'
 
-import { httpErrors } from '@fastify/sensible'
-
 import type * as schema from '@/db/schema'
+import { badRequest } from '@/lib/domain-errors'
 import { formatAmount } from '@/lib/money'
 import type {
   ZeffraBilling,
@@ -132,13 +131,13 @@ export function resolveFiatPayoutAccount(input: {
   switch (input.route.payoutAccountType) {
     case 'card': {
       if (!input.recipient) {
-        throw httpErrors.badRequest('Card payout recipient is required')
+        throw badRequest('Card payout recipient is required')
       }
       if (!CARD_ACCOUNT_PATTERN.test(receiveAccount)) {
-        throw httpErrors.badRequest('Card payout account is invalid')
+        throw badRequest('Card payout account is invalid')
       }
       if (!input.receiveAccountExpireAt) {
-        throw httpErrors.badRequest('Card payout expiry is required')
+        throw badRequest('Card payout expiry is required')
       }
       return {
         receiveAccount,
@@ -149,7 +148,7 @@ export function resolveFiatPayoutAccount(input: {
     case 'paypal': {
       const email = receiveAccount.toLowerCase()
       if (!EMAIL_PATTERN.test(email) || email.length > 128) {
-        throw httpErrors.badRequest('PayPal email is invalid')
+        throw badRequest('PayPal email is invalid')
       }
       return {
         receiveAccount: email,
@@ -162,7 +161,7 @@ export function resolveFiatPayoutAccount(input: {
         ? receiveAccount
         : `$${receiveAccount}`
       if (!CASHTAG_PATTERN.test(normalizedTag)) {
-        throw httpErrors.badRequest('Cash App Cashtag is invalid')
+        throw badRequest('Cash App Cashtag is invalid')
       }
       return {
         receiveAccount: normalizedTag,
@@ -171,7 +170,7 @@ export function resolveFiatPayoutAccount(input: {
       }
     }
     default: {
-      throw httpErrors.badRequest('Fiat payout account type is not supported')
+      throw badRequest('Fiat payout account type is not supported')
     }
   }
 }

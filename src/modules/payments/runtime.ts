@@ -13,6 +13,18 @@ const DEPOSIT_TICK_MS = 30_000
 const WITHDRAWAL_SUBMIT_MS = 10_000
 const WITHDRAWAL_RECONCILE_MS = 60_000
 
+/** One background loop: what to run, how often, and how to log its result. */
+interface PaymentJob {
+  intervalMs: number
+  /** Count reported by the job; `0` means nothing happened and is not logged. */
+  run: () => Promise<number>
+  /** Matches `name`, so the leader key is derived instead of duplicated. */
+  name: string
+  /** Count key used in the log line, e.g. `{ expired: 3 }`. */
+  counter: string
+  message: string
+}
+
 interface PaymentRuntimeOptions {
   cryptoDeposit: CryptoDepositService
   cryptoWithdrawal: CryptoWithdrawalService
@@ -39,57 +51,89 @@ export class PaymentRuntime {
     this.jobs = new BackgroundJobs(
       redisLeaderLock(options.redis),
       options.logger,
-      [
-        {
-          intervalMs: DEPOSIT_TICK_MS,
-          leaderKey: 'payments:crypto-deposit-expire:leader',
-          name: 'crypto:deposit-expire',
-          run: () => this.expireCryptoDeposits(),
+      this.paymentJobs().map((job) => ({
+        intervalMs: job.intervalMs,
+        leaderKey: `payments:${job.name}:leader`,
+        name: job.name,
+        run: async (signal) => {
+          if (signal.aborted) {
+            return
+          }
+          const count = await job.run()
+          if (count > 0) {
+            this.logger.info({ [job.counter]: count }, job.message)
+          }
         },
-        {
-          intervalMs: DEPOSIT_TICK_MS,
-          leaderKey: 'payments:crypto-deposit-reconcile:leader',
-          name: 'crypto:deposit-reconcile',
-          run: () => this.reconcileCryptoDeposits(),
-        },
-        {
-          intervalMs: WITHDRAWAL_SUBMIT_MS,
-          leaderKey: 'payments:crypto-withdrawal-submit:leader',
-          name: 'crypto:withdrawal-submit',
-          run: () => this.submitCryptoWithdrawals(),
-        },
-        {
-          intervalMs: WITHDRAWAL_RECONCILE_MS,
-          leaderKey: 'payments:crypto-withdrawal-reconcile:leader',
-          name: 'crypto:withdrawal-reconcile',
-          run: () => this.reconcileCryptoWithdrawals(),
-        },
-        {
-          intervalMs: DEPOSIT_TICK_MS,
-          leaderKey: 'payments:fiat-deposit-expire:leader',
-          name: 'fiat:deposit-expire',
-          run: () => this.expireFiatDeposits(),
-        },
-        {
-          intervalMs: DEPOSIT_TICK_MS,
-          leaderKey: 'payments:fiat-deposit-reconcile:leader',
-          name: 'fiat:deposit-reconcile',
-          run: () => this.reconcileFiatDeposits(),
-        },
-        {
-          intervalMs: WITHDRAWAL_SUBMIT_MS,
-          leaderKey: 'payments:fiat-payout-submit:leader',
-          name: 'fiat:payout-submit',
-          run: () => this.submitFiatPayouts(),
-        },
-        {
-          intervalMs: WITHDRAWAL_RECONCILE_MS,
-          leaderKey: 'payments:fiat-payout-reconcile:leader',
-          name: 'fiat:payout-reconcile',
-          run: () => this.reconcileFiatPayouts(),
-        },
-      ],
+      })),
     )
+  }
+
+  /**
+   * The eight payment loops, declared as data.
+   *
+   * Each one used to be its own private method consisting of "call the service,
+   * log if the count is positive", so the class held eight near-identical
+   * wrappers purely to vary the counter name and message.
+   */
+  private paymentJobs(): PaymentJob[] {
+    return [
+      {
+        counter: 'expired',
+        intervalMs: DEPOSIT_TICK_MS,
+        message: 'Crypto deposits expired',
+        name: 'crypto:deposit-expire',
+        run: () => this.cryptoDeposit.expireDeposits(),
+      },
+      {
+        counter: 'reconciled',
+        intervalMs: DEPOSIT_TICK_MS,
+        message: 'Crypto deposits reconciled',
+        name: 'crypto:deposit-reconcile',
+        run: () => this.cryptoDeposit.reconcileDeposits(),
+      },
+      {
+        counter: 'submitted',
+        intervalMs: WITHDRAWAL_SUBMIT_MS,
+        message: 'Crypto withdrawals submitted',
+        name: 'crypto:withdrawal-submit',
+        run: () => this.cryptoWithdrawal.processPending(),
+      },
+      {
+        counter: 'reconciled',
+        intervalMs: WITHDRAWAL_RECONCILE_MS,
+        message: 'Crypto withdrawals reconciled',
+        name: 'crypto:withdrawal-reconcile',
+        run: () => this.cryptoWithdrawal.reconcileWithdrawals(),
+      },
+      {
+        counter: 'expired',
+        intervalMs: DEPOSIT_TICK_MS,
+        message: 'Fiat deposits expired',
+        name: 'fiat:deposit-expire',
+        run: () => this.fiatDeposit.expireDeposits(),
+      },
+      {
+        counter: 'reconciled',
+        intervalMs: DEPOSIT_TICK_MS,
+        message: 'Fiat deposits reconciled',
+        name: 'fiat:deposit-reconcile',
+        run: () => this.fiatDeposit.reconcileDeposits(),
+      },
+      {
+        counter: 'submitted',
+        intervalMs: WITHDRAWAL_SUBMIT_MS,
+        message: 'Fiat payouts submitted',
+        name: 'fiat:payout-submit',
+        run: () => this.fiatPayout.processPending(),
+      },
+      {
+        counter: 'reconciled',
+        intervalMs: WITHDRAWAL_RECONCILE_MS,
+        message: 'Fiat payouts reconciled',
+        name: 'fiat:payout-reconcile',
+        run: () => this.fiatPayout.reconcilePayouts(),
+      },
+    ]
   }
 
   async start() {
@@ -106,61 +150,5 @@ export class PaymentRuntime {
 
   getStatuses() {
     return this.jobs.getStatuses()
-  }
-
-  private async expireCryptoDeposits() {
-    const expired = await this.cryptoDeposit.expireDeposits()
-    if (expired > 0) {
-      this.logger.info({ expired }, 'Crypto deposits expired')
-    }
-  }
-
-  private async reconcileCryptoDeposits() {
-    const reconciled = await this.cryptoDeposit.reconcileDeposits()
-    if (reconciled > 0) {
-      this.logger.info({ reconciled }, 'Crypto deposits reconciled')
-    }
-  }
-
-  private async submitCryptoWithdrawals() {
-    const submitted = await this.cryptoWithdrawal.processPending()
-    if (submitted > 0) {
-      this.logger.info({ submitted }, 'Crypto withdrawals submitted')
-    }
-  }
-
-  private async reconcileCryptoWithdrawals() {
-    const reconciled = await this.cryptoWithdrawal.reconcileWithdrawals()
-    if (reconciled > 0) {
-      this.logger.info({ reconciled }, 'Crypto withdrawals reconciled')
-    }
-  }
-
-  private async expireFiatDeposits() {
-    const expired = await this.fiatDeposit.expireDeposits()
-    if (expired > 0) {
-      this.logger.info({ expired }, 'Fiat deposits expired')
-    }
-  }
-
-  private async reconcileFiatDeposits() {
-    const reconciled = await this.fiatDeposit.reconcileDeposits()
-    if (reconciled > 0) {
-      this.logger.info({ reconciled }, 'Fiat deposits reconciled')
-    }
-  }
-
-  private async submitFiatPayouts() {
-    const submitted = await this.fiatPayout.processPending()
-    if (submitted > 0) {
-      this.logger.info({ submitted }, 'Fiat payouts submitted')
-    }
-  }
-
-  private async reconcileFiatPayouts() {
-    const reconciled = await this.fiatPayout.reconcilePayouts()
-    if (reconciled > 0) {
-      this.logger.info({ reconciled }, 'Fiat payouts reconciled')
-    }
   }
 }

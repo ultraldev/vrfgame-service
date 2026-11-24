@@ -1,3 +1,9 @@
+import type {
+  FiatBilling,
+  FiatDevice,
+  FiatRecipient,
+} from '@/modules/payments/fiat/port'
+
 export interface ZeffraConfig {
   apiBaseUrl: string
   authReturnUrl?: string
@@ -9,42 +15,9 @@ export interface ZeffraConfig {
   website?: string
 }
 
-export interface ZeffraBilling {
-  address1?: string
-  address2?: string
-  city?: string
-  country?: string
-  email?: string
-  firstName?: string
-  lastName?: string
-  phone?: string
-  postalCode?: string
-  state?: string
-}
-
-export interface ZeffraDevice {
-  browser?: string
-  cardInputMethod?: 'typed' | 'pasted'
-  clientIp: string
-  cookie?: string
-  language?: string
-  os?: string
-  screenResolution?: string
-  timezone?: string
-}
-
-export interface ZeffraRecipient {
-  address: string
-  birthday?: string
-  city: string
-  country: string
-  email: string
-  firstName: string
-  lastName: string
-  phone: string
-  postalCode: string
-  state: string
-}
+export type ZeffraBilling = FiatBilling
+export type ZeffraDevice = FiatDevice
+export type ZeffraRecipient = FiatRecipient
 
 export interface ZeffraDepositInput {
   amount: bigint
@@ -89,23 +62,34 @@ export interface ZeffraPayoutResult {
 
 export type ZeffraOrderStatus = 'pending' | 'succeeded' | 'failed'
 
-export interface ZeffraDepositQuery {
+interface ZeffraOrderFound {
   failReason?: string
-  found: boolean
+  found: true
   providerOrderNo?: string
   providerPayload?: Record<string, unknown>
-  status?: ZeffraOrderStatus
+  status: ZeffraOrderStatus
 }
 
-export interface ZeffraPayoutQuery extends ZeffraDepositQuery {
+interface ZeffraOrderMissing {
+  failureReason?: string
+  found: false
+  reason: 'not_found' | 'retryable_error'
+}
+
+export type ZeffraDepositQuery = ZeffraOrderFound | ZeffraOrderMissing
+
+export interface ZeffraPayoutFound extends ZeffraOrderFound {
   confirmUrl?: string
   needUserConfirm?: boolean
 }
 
+export type ZeffraPayoutQuery = ZeffraPayoutFound | ZeffraOrderMissing
+
 export type ZeffraEventType = 'deposit' | 'payout' | 'refund'
 
 export interface ZeffraEvent {
-  amount: string
+  /** Minor units (2 decimals), already parsed from the provider's decimal string. */
+  amount: bigint
   currency?: string
   failReason?: string
   merchantOrderNo: string

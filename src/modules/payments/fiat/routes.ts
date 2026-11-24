@@ -1,14 +1,9 @@
-import { httpErrors } from '@fastify/sensible'
 import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
 
-import {
-  captureRawBody,
-  paymentFailures as failures,
-  requestHeaders,
-} from '../http'
+import { paymentFailures as failures } from '../http'
 import {
   FiatDeposit,
   FiatDepositInput,
@@ -25,11 +20,7 @@ import { getFiatOptions } from './service'
 
 const PREFIX = `${API_PREFIX}/wallet/fiat`
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
@@ -80,7 +71,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listFiatDeposits',
+      operationId: 'getFiatDeposits',
       querystring: FiatHistoryQuery,
       response: { 200: FiatOrderList, ...failures },
     },
@@ -143,7 +134,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listFiatPayouts',
+      operationId: 'getFiatPayouts',
       querystring: FiatHistoryQuery,
       response: { 200: FiatOrderList, ...failures },
     },
@@ -166,26 +157,19 @@ function routes(
   })
 
   app.route({
-    handler: async (request, reply) => {
-      const rawBody = request.rawBody
-      if (!rawBody || rawBody.length === 0) {
-        throw httpErrors.badRequest('Missing raw body')
-      }
-      return reply
-        .code(200)
-        .send(
-          await fastify.paymentWebhook.handleZeffra(
-            rawBody,
-            requestHeaders(request),
-          ),
-        )
+    handler: (request) => {
+      const { user } = fastify.auth.session(request)
+      return fastify.fiatPayout.cancel(request.params.orderId, user.id)
     },
     method: 'POST',
-    preParsing: captureRawBody,
-    schema: { hide: true },
-    url: `${API_PREFIX}/webhooks/zeffra`,
+    preHandler: fastify.auth.required,
+    schema: {
+      operationId: 'cancelFiatPayout',
+      params: FiatOrderParams,
+      response: { 200: FiatPayout, ...failures },
+    },
+    url: `${PREFIX}/payouts/:orderId/cancellations`,
   })
-  done()
 }
 
 export default routes

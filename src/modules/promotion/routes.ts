@@ -1,9 +1,9 @@
-import { httpErrors } from '@fastify/sensible'
 import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
-import { Failure } from '@/lib/schemas'
+import { badRequest, notFound } from '@/lib/domain-errors'
+import { resourceFailures } from '@/lib/schemas'
 import { getWageringLadder, claimWageringBonus } from '@/modules/bonus/service'
 
 import {
@@ -21,27 +21,15 @@ import {
 import { NEW_USER_DEPOSIT_PROMOTION_CODE } from './util'
 
 const PREFIX = `${API_PREFIX}/promotions`
-const failures = {
-  400: Failure,
-  401: Failure,
-  403: Failure,
-  404: Failure,
-  409: Failure,
-  500: Failure,
-  503: Failure,
-}
+const failures = resourceFailures
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
     handler: async (request) => ({
       items: await Promise.all([
-        getNewUserDepositBonus(fastify.db, fastify.redis, request.user?.id),
+        getNewUserDepositBonus(fastify.db, request.user?.id),
         getNewUserCashback(fastify.db, request.user?.id),
         getNewUserLeaderboardBonus(fastify.db, request.user?.id),
         getWageringLadder(fastify.db, request.user?.id),
@@ -50,7 +38,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.optional,
     schema: {
-      operationId: 'listPromotions',
+      operationId: 'getPromotions',
       response: { 200: PromotionList, ...failures },
     },
     url: PREFIX,
@@ -64,7 +52,7 @@ function routes(
       }
       if (request.params.promotionCode === 'wagering-bonus') {
         if (request.body?.tier === undefined) {
-          throw httpErrors.badRequest('Wagering bonus tier is required')
+          throw badRequest('Wagering bonus tier is required')
         }
         return claimWageringBonus(
           fastify.db,
@@ -74,7 +62,7 @@ function routes(
           request.body.tier,
         )
       }
-      throw httpErrors.notFound('Promotion not found')
+      throw notFound('Promotion not found')
     },
     method: 'POST',
     preHandler: fastify.auth.required,
@@ -86,7 +74,6 @@ function routes(
     },
     url: `${PREFIX}/:promotionCode/claims`,
   })
-  done()
 }
 
 export default routes

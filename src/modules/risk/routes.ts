@@ -2,11 +2,12 @@ import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
-import { Failure } from '@/lib/schemas'
+import { resourceFailures } from '@/lib/schemas'
 import {
   createExclusion,
   listExclusions,
   listLimits,
+  liftExclusion,
   updateLimits,
 } from '@/modules/risk/service'
 
@@ -14,26 +15,17 @@ import {
   CreateExclusion,
   RiskExclusion,
   RiskExclusionList,
+  RiskExclusionLiftResult,
+  RiskExclusionParams,
   RiskLimitList,
   UpdateLimits,
   UserRiskLimits,
 } from './schema'
 
 const PREFIX = `${API_PREFIX}/risk`
-const failures = {
-  400: Failure,
-  401: Failure,
-  403: Failure,
-  409: Failure,
-  500: Failure,
-  503: Failure,
-}
+const failures = resourceFailures
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
@@ -56,12 +48,27 @@ function routes(
   app.route({
     handler: (request) => {
       const { user } = fastify.auth.session(request)
+      return liftExclusion(fastify.db, user.id, request.params.exclusionId)
+    },
+    method: 'DELETE',
+    preHandler: fastify.auth.required,
+    schema: {
+      operationId: 'liftRiskExclusion',
+      params: RiskExclusionParams,
+      response: { 200: RiskExclusionLiftResult, ...failures },
+    },
+    url: `${PREFIX}/exclusions/:exclusionId`,
+  })
+
+  app.route({
+    handler: (request) => {
+      const { user } = fastify.auth.session(request)
       return listExclusions(fastify.db, user.id)
     },
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listRiskExclusions',
+      operationId: 'getRiskExclusions',
       response: { 200: RiskExclusionList, ...failures },
     },
     url: `${PREFIX}/exclusions`,
@@ -75,7 +82,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listRiskLimits',
+      operationId: 'getRiskLimits',
       response: { 200: RiskLimitList, ...failures },
     },
     url: `${PREFIX}/limits`,
@@ -95,8 +102,6 @@ function routes(
     },
     url: `${PREFIX}/limits`,
   })
-
-  done()
 }
 
 export default routes

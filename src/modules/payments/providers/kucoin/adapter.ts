@@ -1,431 +1,58 @@
-import { errorMessage } from '@/lib/errors'
 import { parseAmount } from '@/lib/money'
-import { isRecord } from '@/lib/object'
+import type {
+  CryptoDepositQuery,
+  CryptoDepositRequest,
+  CryptoProvider,
+  CryptoWithdrawalRequest,
+  CryptoWithdrawalSubmission,
+} from '@/modules/payments/crypto/port'
+import { paymentError } from '@/modules/payments/http'
+import type {
+  DepositEvent,
+  DepositTicket,
+  ParsedWebhook,
+  WithdrawalEvent,
+  WithdrawalQuote,
+} from '@/modules/payments/port'
 
 import { KuCoinPayClient } from './client'
-import type { KuCoinPayConfig, KuCoinPayOnchainOrder } from './client'
-import { KuCoinPayRequestError } from './errors'
+import type { KuCoinPayConfig } from './client'
 import { KuCoinPayoutError } from './payout-error'
 import { buildSignatureString, verifySignature } from './signature'
-import { arrayOfRecords, stringField } from './util'
+import {
+  ASSET_DECIMALS,
+  USDT_DECIMALS,
+  detectWebhookEventType,
+  feeInput,
+  isConfigured,
+  isValidPayoutAddress,
+  mapCreateError,
+  mapPayoutError,
+  parseOnchainPayment,
+  parsePayload,
+  parsePayout,
+  parseQueriedOnchainOrder,
+  signatureFieldsForEvent,
+  toDepositEvent,
+  toKuCoinChain,
+  toWithdrawalEvent,
+} from './webhook'
+import type {
+  KuCoinCreateDepositInput,
+  KuCoinCreateDepositResult,
+  KuCoinQueryDepositInput,
+  KuCoinSubmitWithdrawalInput,
+  KuCoinSubmitWithdrawalResult,
+  KuCoinWithdrawalFeeInput,
+  KuCoinWithdrawalFeeResult,
+  RawKuCoinDepositEvent,
+  RawKuCoinWithdrawalEvent,
+} from './webhook'
 
-const OFFCHAIN_PAYMENT_FIELDS = [
-  'apiKey',
-  'errorReason',
-  'orderAmount',
-  'orderCurrency',
-  'payOrderId',
-  'payTime',
-  'reference',
-  'refundCurrency',
-  'requestId',
-  'status',
-  'subMerchantId',
-  'timestamp',
-] as const
-
-const ONCHAIN_PAYMENT_FIELDS = [
-  'apiKey',
-  'assetUniqueId',
-  'chain',
-  'currency',
-  'paymentAmount',
-  'paymentCurrency',
-  'paymentOrderType',
-  'paymentStatus',
-  'payOrderId',
-  'requestId',
-  'status',
-  'subMerchantId',
-  'timestamp',
-] as const
-
-const TRON_ADDRESS_PATTERN = /^T[a-zA-Z0-9]{33}$/u
-const USDT_DECIMALS = 6
-
-const PAYOUT_FIELDS = [
-  'apiKey',
-  'batchNo',
-  'chain',
-  'currency',
-  'payoutType',
-  'processingFee',
-  'requestId',
-  'status',
-  'totalAmount',
-  'totalCount',
-  'totalPaidAmount',
-  'totalPayoutFee',
-  'timestamp',
-] as const
-
-type KuCoinWebhookEventType = 'offchain_payment' | 'onchain_payment' | 'payout'
-
-export interface KuCoinDepositEvent {
-  address?: string
-  amount?: string
-  chain: string
-  failureReason?: string
-  providerOrderId?: string
-  providerPayload: Record<string, unknown>
-  providerTxId?: string
-  requestId?: string
-  status: 'failed' | 'processing' | 'succeeded'
-  symbol: string
-  txHash?: string
-  type: 'deposit'
-}
-
-export interface KuCoinWithdrawalEvent {
-  address?: string
-  amount?: string
-  chain: string
-  failureReason?: string
-  providerBatchId?: string
-  providerFee?: string
-  providerPayload: Record<string, unknown>
-  requestId?: string
-  status: 'failed' | 'pending_approval' | 'processing' | 'succeeded'
-  symbol: string
-  txHash?: string
-  type: 'withdrawal'
-}
-
-export type KuCoinWebhookResult =
-  | {
-      events: KuCoinDepositEvent[]
-      eventType: 'onchain_payment'
-      payload: Record<string, unknown>
-    }
-  | {
-      eventType: 'offchain_payment' | 'payout'
-      events?: KuCoinWithdrawalEvent[]
-      payload: Record<string, unknown>
-      reason: string
-    }
-
-export interface KuCoinCreateDepositInput {
-  amount: bigint
-  chain: string
-  currency: string
-  decimals: number
-  requestId: string
-  symbol: string
-}
-
-export interface KuCoinCreateDepositResult {
-  address: string
-  appPayUrl?: string
-  expiresAt: Date
-  providerOrderId: string
-  providerPayload: Record<string, unknown>
-}
-
-export interface KuCoinQueryDepositInput {
-  address: string
-  createdAt: Date
-  currency: string
-  requestId: string
-}
-
-export interface KuCoinWithdrawalFeeInput {
-  amount: bigint
-  chain: string
-  currency: string
-  decimals: number
-  platformFeeFixed?: bigint
-  symbol: string
-}
-
-export interface KuCoinWithdrawalFeeResult {
-  fee: bigint
-  platformFee: bigint
-  receiveAmount: bigint
-}
-
-export interface KuCoinSubmitWithdrawalInput {
-  amount: bigint
-  chain: string
-  currency: string
-  decimals: number
-  platformFeeFixed?: bigint
-  requestId: string
-  symbol: string
-  toAddress: string
-}
-
-export interface KuCoinSubmitWithdrawalResult {
-  externalRefId: string
-  fee: bigint
-  platformFee: bigint
-  status: 'processing'
-}
-
-function isConfigured(config: KuCoinPayConfig) {
-  return Boolean(
-    config.apiKey?.trim() &&
-    config.platformPublicKey?.trim() &&
-    config.privateKey?.trim() &&
-    config.subMerchantId?.trim(),
-  )
-}
-
-function paymentError(message: string, statusCode: number) {
-  return Object.assign(new Error(message), { statusCode })
-}
-
-function parsePayload(rawBody: Buffer) {
-  const value: unknown = JSON.parse(rawBody.toString('utf-8'))
-  if (!isRecord(value)) {
-    throw paymentError('Invalid KuCoin Pay callback body', 400)
-  }
-  return value
-}
-
-function detectWebhookEventType(
-  payload: Record<string, unknown>,
-): KuCoinWebhookEventType | null {
-  const orderType = stringField(payload, ['orderType']).toUpperCase()
-  if (orderType === 'PAYOUT') {
-    return 'payout'
-  }
-  if (orderType === 'ONCHAIN_PAYMENT') {
-    return 'onchain_payment'
-  }
-  if (orderType === 'TRADE') {
-    return 'offchain_payment'
-  }
-  if (payload.withdrawDetailDtoList || payload.batchNo) {
-    return 'payout'
-  }
-  if (payload.paymentOrderType || payload.paymentStatus) {
-    return 'onchain_payment'
-  }
-  if (payload.orderAmount && payload.payOrderId) {
-    return 'offchain_payment'
-  }
-  return null
-}
-
-function signatureFieldsForEvent(eventType: KuCoinWebhookEventType) {
-  switch (eventType) {
-    case 'offchain_payment': {
-      return OFFCHAIN_PAYMENT_FIELDS
-    }
-    case 'onchain_payment': {
-      return ONCHAIN_PAYMENT_FIELDS
-    }
-    case 'payout': {
-      return PAYOUT_FIELDS
-    }
-    default: {
-      throw paymentError('Unsupported KuCoin Pay callback type', 400)
-    }
-  }
-}
-
-function toCanonicalChain(chain: string) {
-  const normalized = chain.trim().toUpperCase()
-  return normalized === 'TRX' || normalized === 'TRON' ? 'TRON' : normalized
-}
-
-function toKuCoinChain(chain: string) {
-  return toCanonicalChain(chain) === 'TRON' ? 'trx' : null
-}
-
-function onchainStatus(payload: Record<string, unknown>) {
-  const status = stringField(payload, ['status']).toUpperCase()
-  const paymentStatus = stringField(payload, ['paymentStatus']).toUpperCase()
-  if (
-    (status === 'USER_PAY_COMPLETED' || status === 'SUCCEEDED') &&
-    (paymentStatus === 'FULL_PAYMENT' || paymentStatus === 'OVER_PAYMENT')
-  ) {
-    return 'succeeded' as const
-  }
-  if (status === 'USER_PAY_COMPLETED' && paymentStatus === 'PART_PAYMENT') {
-    return 'processing' as const
-  }
-  if (
-    status === 'FAILED' ||
-    status === 'RISK_REJECT' ||
-    status === 'EXPIRED' ||
-    paymentStatus === 'WRONG_PAYMENT'
-  ) {
-    return 'failed' as const
-  }
-  return null
-}
-
-function parseOnchainPayment(
-  payload: Record<string, unknown>,
-): KuCoinDepositEvent[] {
-  const symbol = stringField(payload, [
-    'paymentCurrency',
-    'currency',
-  ]).toUpperCase()
-  const chain = toCanonicalChain(stringField(payload, ['chain']))
-  if (chain !== 'TRON' || symbol !== 'USDT') {
-    return []
-  }
-  const status = onchainStatus(payload)
-  if (!status) {
-    return []
-  }
-  const amount = stringField(payload, ['paymentAmount'])
-  const address = stringField(payload, ['address'])
-  const requestId = stringField(payload, ['requestId'])
-  const providerOrderId = stringField(payload, ['payOrderId'])
-  const providerTxId = stringField(payload, [
-    'assetUniqueId',
-    'txId',
-    'payOrderId',
-  ])
-  if (status === 'succeeded' && (!amount || !address || !providerTxId)) {
-    throw paymentError(
-      'KuCoin Pay deposit callback is missing amount, address, or transaction ID',
-      400,
-    )
-  }
-
-  return [
-    {
-      address: amount && address ? address : undefined,
-      amount: amount || undefined,
-      chain,
-      failureReason:
-        status === 'failed'
-          ? stringField(payload, ['errorReason', 'status']).slice(0, 500)
-          : undefined,
-      providerOrderId: providerOrderId || undefined,
-      providerPayload: payload,
-      providerTxId: providerTxId || undefined,
-      requestId: requestId || undefined,
-      status,
-      symbol,
-      txHash: stringField(payload, ['txId']) || undefined,
-      type: 'deposit',
-    },
-  ]
-}
-
-function parseQueriedOnchainOrder(
-  order: KuCoinPayOnchainOrder,
-  requestId: string,
-) {
-  return parseOnchainPayment({
-    ...order,
-    chain: order.paymentChain ?? order.chain,
-    requestId: order.requestId ?? requestId,
-  })
-}
-
-function payoutStatus(
-  detail: Record<string, unknown>,
-  batchStatus?: string,
-): KuCoinWithdrawalEvent['status'] {
-  const detailStatus = stringField(detail, ['status']).toUpperCase()
-  const rootStatus = (batchStatus ?? '').toUpperCase()
-  if (detailStatus === 'SUCCEEDED') {
-    return 'succeeded'
-  }
-  if (detailStatus === 'FAILED' || rootStatus === 'FAILED') {
-    return 'failed'
-  }
-  if (
-    detailStatus === 'PENDING_APPROVAL' ||
-    rootStatus === 'PENDING_APPROVAL'
-  ) {
-    return 'pending_approval'
-  }
-  return 'processing'
-}
-
-function parsePayout(
-  payload: Record<string, unknown>,
-): KuCoinWithdrawalEvent[] {
-  const chain = toCanonicalChain(stringField(payload, ['chain']))
-  const symbol = stringField(payload, ['currency']).toUpperCase()
-  const batchNo = stringField(payload, ['batchNo'])
-  const details = arrayOfRecords(payload, ['withdrawDetailDtoList']) ?? []
-  if (chain !== 'TRON' || symbol !== 'USDT') {
-    return []
-  }
-
-  return details.flatMap((detail) => {
-    const requestId = stringField(detail, ['detailId'])
-    const address = stringField(detail, ['receiverAddress'])
-    const amount = stringField(detail, ['amount'])
-    if (!requestId || !address || !amount) {
-      return []
-    }
-    const status = payoutStatus(detail, stringField(payload, ['status']))
-    return [
-      {
-        address,
-        amount,
-        chain,
-        failureReason:
-          status === 'failed'
-            ? stringField(detail, ['remark', 'failureReason']) ||
-              'KuCoin Pay payout failed'
-            : undefined,
-        providerBatchId: batchNo || undefined,
-        providerFee:
-          stringField(detail, ['payoutFee']) ||
-          stringField(payload, ['processingFee']) ||
-          undefined,
-        providerPayload: { detail, payload },
-        requestId,
-        status,
-        symbol,
-        txHash: stringField(detail, ['txHash', 'transactionHash']) || undefined,
-        type: 'withdrawal' as const,
-      },
-    ]
-  })
-}
-
-function isValidTronAddress(address: string) {
-  return TRON_ADDRESS_PATTERN.test(address)
-}
-
-function mapPayoutError(error: unknown) {
-  if (error instanceof KuCoinPayoutError) {
-    return error
-  }
-  if (error instanceof KuCoinPayRequestError) {
-    if (error.failureClass === 'throttled') {
-      return new KuCoinPayoutError(error.message, 'retry_later')
-    }
-    if (error.failureClass === 'rejected') {
-      return new KuCoinPayoutError(
-        error.message,
-        error.code === '480014' ||
-          /insufficient|not enough|balance too low/iu.test(error.message)
-          ? 'retry_later'
-          : 'rejected',
-      )
-    }
-    return new KuCoinPayoutError(error.message, 'unknown')
-  }
-  return new KuCoinPayoutError(errorMessage(error), 'unknown')
-}
-
-function mapCreateError(error: unknown) {
-  if (error instanceof KuCoinPayRequestError) {
-    if (error.failureClass === 'rejected') {
-      return paymentError(error.message, 400)
-    }
-    if (error.failureClass === 'throttled') {
-      return paymentError('KuCoin Pay is rate limited', 503)
-    }
-    return paymentError('KuCoin Pay is temporarily unavailable', 503)
-  }
-  return error
-}
-
-export class KuCoinPayAdapter {
+export class KuCoinPayAdapter implements CryptoProvider {
+  readonly code = 'kucoinpay'
   readonly providerCode = 'kucoinpay'
+  readonly rail = 'crypto' as const
   private readonly client: KuCoinPayClient
   private readonly config: KuCoinPayConfig
 
@@ -434,39 +61,72 @@ export class KuCoinPayAdapter {
     this.client = new KuCoinPayClient(config)
   }
 
-  createDeposit(
-    input: KuCoinCreateDepositInput,
-  ): Promise<KuCoinCreateDepositResult> {
-    return this.createDepositInternal(input)
+  async createDeposit(input: CryptoDepositRequest): Promise<DepositTicket> {
+    const result = await this.createDepositInternal({
+      amount: input.amount,
+      chain: input.asset.chain,
+      currency: input.currency,
+      decimals: input.decimals,
+      requestId: input.requestId,
+      symbol: input.asset.symbol,
+    })
+    return {
+      address: result.address,
+      expiresAt: result.expiresAt,
+      providerOrderId: result.providerOrderId,
+      providerPayload: result.providerPayload,
+      redirectUrl: result.appPayUrl ?? null,
+    }
   }
 
-  queryDeposit(
-    input: KuCoinQueryDepositInput,
-  ): Promise<KuCoinDepositEvent | null> {
-    return this.queryDepositInternal(input)
+  async queryDeposit(input: CryptoDepositQuery): Promise<DepositEvent | null> {
+    const raw = await this.queryDepositInternal({
+      address: input.address,
+      createdAt: input.createdAt,
+      currency: input.currency,
+      requestId: input.requestId,
+    })
+    return raw ? toDepositEvent(raw) : null
   }
 
-  quoteWithdrawal(input: KuCoinWithdrawalFeeInput) {
-    return this.loadWithdrawalFee(input)
+  async quoteWithdrawal(
+    input: CryptoWithdrawalRequest,
+  ): Promise<WithdrawalQuote> {
+    const quote = await this.loadWithdrawalFee(feeInput(input))
+    return {
+      platformFee: quote.platformFee,
+      providerFee: quote.fee,
+      receiveAmount: quote.receiveAmount,
+    }
   }
 
-  submitWithdrawal(
-    input: KuCoinSubmitWithdrawalInput,
-  ): Promise<KuCoinSubmitWithdrawalResult> {
-    return this.submitWithdrawalInternal(input)
+  async submitWithdrawal(
+    input: CryptoWithdrawalRequest,
+  ): Promise<CryptoWithdrawalSubmission> {
+    const result = await this.submitWithdrawalInternal({
+      ...feeInput(input),
+      requestId: input.requestId,
+      toAddress: input.destination,
+    })
+    return {
+      externalRefId: result.externalRefId,
+      providerFee: result.fee,
+      status: result.status,
+    }
   }
 
-  queryWithdrawal(
+  async queryWithdrawal(
     requestId: string,
-    batchId?: string,
-  ): Promise<KuCoinWithdrawalEvent | null> {
-    return this.queryWithdrawalInternal(requestId, batchId)
+    externalRefId?: string,
+  ): Promise<WithdrawalEvent | null> {
+    const raw = await this.queryWithdrawalInternal(requestId, externalRefId)
+    return raw ? toWithdrawalEvent(raw) : null
   }
 
   verifyWebhook(
     rawBody: Buffer,
     headers: Record<string, string | undefined>,
-  ): KuCoinWebhookResult {
+  ): boolean {
     if (!this.isConfigured()) {
       throw paymentError('KuCoin Pay is not configured', 503)
     }
@@ -477,7 +137,6 @@ export class KuCoinPayAdapter {
     if (!signature || !timestamp || !apiKey || !publicKey) {
       throw paymentError('Missing KuCoin Pay signature headers', 400)
     }
-
     const payload = parsePayload(rawBody)
     const eventType = detectWebhookEventType(payload)
     if (!eventType) {
@@ -492,31 +151,50 @@ export class KuCoinPayAdapter {
     if (!verifySignature({ publicKey, signature, signingString })) {
       throw paymentError('Invalid KuCoin Pay callback signature', 400)
     }
+    return true
+  }
 
+  parseWebhook(rawBody: Buffer): ParsedWebhook {
+    if (!this.isConfigured()) {
+      throw paymentError('KuCoin Pay is not configured', 503)
+    }
+    const payload = parsePayload(rawBody)
+    const eventType = detectWebhookEventType(payload)
+    if (!eventType) {
+      throw paymentError('Unsupported KuCoin Pay callback type', 400)
+    }
     if (eventType === 'onchain_payment') {
-      return { eventType, events: parseOnchainPayment(payload), payload }
+      return {
+        events: parseOnchainPayment(payload).map(toDepositEvent),
+        payload,
+      }
     }
     if (eventType === 'payout') {
       return {
-        eventType,
-        events: parsePayout(payload),
+        events: parsePayout(payload).map(toWithdrawalEvent),
         payload,
-        reason: 'KuCoin Pay payout event',
       }
     }
-    return {
-      eventType,
-      payload,
-      reason: 'Off-chain payment events are not supported',
-    }
+    // Off-chain KuCoin payments are not a rail this platform settles on.
+    return { events: [], payload }
   }
 
   isConfigured() {
     return isConfigured(this.config)
   }
 
-  static isValidAddress(chain: string, address: string) {
-    return toCanonicalChain(chain) === 'TRON' && isValidTronAddress(address)
+  isValidAddress(chain: string, address: string) {
+    // Checks the account is configured before validating the address: an
+    // unconfigured adapter must not look like it can accept payouts.
+    return this.isConfigured() && isValidPayoutAddress(chain, address)
+  }
+
+  assetDecimals(currency: string) {
+    // Reads the adapter's own configuration: an unconfigured adapter supports
+    // nothing, which keeps the decimal lookup consistent with isValidAddress.
+    return this.isConfigured() && currency.trim().toUpperCase() === 'USDT'
+      ? ASSET_DECIMALS
+      : 0
   }
 
   private async createDepositInternal(
@@ -562,7 +240,7 @@ export class KuCoinPayAdapter {
 
   private async queryDepositInternal(
     input: KuCoinQueryDepositInput,
-  ): Promise<KuCoinDepositEvent | null> {
+  ): Promise<RawKuCoinDepositEvent | null> {
     if (!this.isConfigured()) {
       throw paymentError('KuCoin Pay is not configured', 503)
     }
@@ -611,13 +289,14 @@ export class KuCoinPayAdapter {
         throw paymentError('KuCoin Pay payout fee is unavailable', 503)
       }
       const fee = parseAmount(quoted.withdrawFee, input.decimals)
-      if (fee >= input.amount) {
+      const platformFee = input.platformFeeFixed ?? 0n
+      if (fee + platformFee >= input.amount) {
         throw paymentError('Withdrawal amount must exceed the network fee', 400)
       }
       return {
         fee,
-        platformFee: input.platformFeeFixed ?? 0n,
-        receiveAmount: input.amount - fee,
+        platformFee,
+        receiveAmount: input.amount - fee - platformFee,
       }
     } catch (error) {
       throw mapCreateError(error)
@@ -638,7 +317,7 @@ export class KuCoinPayAdapter {
         'rejected',
       )
     }
-    if (!KuCoinPayAdapter.isValidAddress(input.chain, input.toAddress)) {
+    if (!isValidPayoutAddress(input.chain, input.toAddress)) {
       throw new KuCoinPayoutError('Invalid TRON payout address', 'rejected')
     }
     try {
@@ -666,7 +345,7 @@ export class KuCoinPayAdapter {
   private async queryWithdrawalInternal(
     requestId: string,
     batchId?: string,
-  ): Promise<KuCoinWithdrawalEvent | null> {
+  ): Promise<RawKuCoinWithdrawalEvent | null> {
     if (!this.isConfigured()) {
       throw paymentError('KuCoin Pay is not configured', 503)
     }

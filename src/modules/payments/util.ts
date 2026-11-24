@@ -45,10 +45,3 @@ export function hashPaymentRequest(
     })
   return `v1:${createHash('sha256').update(JSON.stringify(payload)).digest('hex')}`
 }
-
-export function ceilBps(amount: bigint, bps: number) {
-  if (amount === 0n || bps === 0) {
-    return 0n
-  }
-  return (amount * BigInt(bps) + 9999n) / 10_000n
-}

@@ -2,12 +2,17 @@ import { Readable } from 'node:stream'
 
 import type { FastifyRequest } from 'fastify'
 
+import { domainError, payloadTooLarge } from '@/lib/domain-errors'
 import { Failure } from '@/lib/schemas'
 
 declare module 'fastify' {
   interface FastifyRequest {
     rawBody?: Buffer
   }
+}
+
+export function paymentError(message: string, statusCode: number) {
+  return domainError(statusCode, message)
 }
 
 export const paymentFailures = {
@@ -21,14 +26,27 @@ export const paymentFailures = {
   503: Failure,
 }
 
+/**
+ * Provider callbacks are small JSON documents. Streaming them without a cap let
+ * a single request buffer an arbitrary amount of memory before signature
+ * verification ever ran.
+ */
+const MAX_WEBHOOK_BODY_BYTES = 256 * 1024
+
 export async function captureRawBody(
   request: FastifyRequest,
   _reply: unknown,
   payload: NodeJS.ReadableStream,
 ) {
   const chunks: Buffer[] = []
+  let size = 0
   for await (const chunk of payload) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buffer.length
+    if (size > MAX_WEBHOOK_BODY_BYTES) {
+      throw payloadTooLarge('Payment callback body is too large')
+    }
+    chunks.push(buffer)
   }
   const rawBody = Buffer.concat(chunks)
   request.rawBody = rawBody

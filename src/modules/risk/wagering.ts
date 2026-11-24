@@ -2,13 +2,21 @@ import { and, asc, eq, inArray, sql } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
-import { formatAmount } from '@/lib/money'
+import { notFound, serviceUnavailable } from '@/lib/domain-errors'
+import { advisoryLock, LOCK_KEYS } from '@/lib/locks'
+import { formatAmount, normalizeDecimals } from '@/lib/money'
 import type { WalletTransaction } from '@/modules/wallet/ledger'
 
 import { riskRejected } from './util'
 
 const SETTLED_GAME_STATUSES = ['settled', 'cashed_out', 'lost'] as const
-const OCCUPYING_CRYPTO_STATUSES = [
+/**
+ * Every withdrawal that has been requested and not failed, including ones that
+ * already succeeded. The gate is a lifetime cap ("wager N times what you have
+ * withdrawn"), so settled withdrawals must keep counting; excluding them would
+ * reset the requirement after each payout.
+ */
+const WITHDRAWN_CRYPTO_STATUSES = [
   'pending_review',
   'queued',
   'submitting',
@@ -17,7 +25,7 @@ const OCCUPYING_CRYPTO_STATUSES = [
   'pending_approval',
   'succeeded',
 ] as const
-const OCCUPYING_FIAT_STATUSES = [
+const WITHDRAWN_FIAT_STATUSES = [
   'pending_review',
   'queued',
   'submitting',
@@ -35,21 +43,10 @@ export interface WageringGateOptions {
 }
 
 interface WageringTotals {
-  occupied: bigint
+  /** Lifetime wagered amount, converted to the reporting currency. */
   wagering: bigint
-}
-
-function normalizeAmount(
-  amount: bigint,
-  fromDecimals: number,
-  toDecimals: number,
-) {
-  if (fromDecimals === toDecimals) {
-    return amount
-  }
-  return fromDecimals < toDecimals
-    ? amount * 10n ** BigInt(toDecimals - fromDecimals)
-    : amount / 10n ** BigInt(fromDecimals - toDecimals)
+  /** Lifetime withdrawn (or in-flight) amount, converted to the reporting currency. */
+  withdrawn: bigint
 }
 
 async function reportingCurrency(db: QueryDatabase, configured?: string) {
@@ -61,9 +58,8 @@ async function reportingCurrency(db: QueryDatabase, configured?: string) {
     if (row) {
       return row
     }
-    throw Object.assign(
-      new Error(`Unknown wagering reporting currency: ${configured}`),
-      { statusCode: 503 },
+    throw serviceUnavailable(
+      `Unknown wagering reporting currency: ${configured}`,
     )
   }
   const preferred = await db.query.currency.findFirst({
@@ -79,9 +75,7 @@ async function reportingCurrency(db: QueryDatabase, configured?: string) {
     where: eq(schema.currency.enabled, true),
   })
   if (!fallback) {
-    throw Object.assign(new Error('No reporting currency configured'), {
-      statusCode: 503,
-    })
+    throw serviceUnavailable('No reporting currency configured')
   }
   return fallback
 }
@@ -96,7 +90,7 @@ function sumByCurrency(
 ) {
   let total = 0n
   for (const row of rows) {
-    total += normalizeAmount(
+    total += normalizeDecimals(
       BigInt(row.total),
       decimals.get(row.currency) ?? reportingDecimals,
       reportingDecimals,
@@ -157,7 +151,7 @@ async function sumWagering(
   )
 }
 
-async function sumOccupied(
+async function sumWithdrawn(
   db: QueryDatabase,
   userId: string,
   reportingDecimals: number,
@@ -171,7 +165,7 @@ async function sumOccupied(
     .where(
       and(
         eq(schema.cryptoWithdrawal.userId, userId),
-        inArray(schema.cryptoWithdrawal.status, [...OCCUPYING_CRYPTO_STATUSES]),
+        inArray(schema.cryptoWithdrawal.status, [...WITHDRAWN_CRYPTO_STATUSES]),
       ),
     )
     .groupBy(schema.cryptoWithdrawal.currencyCode)
@@ -185,7 +179,7 @@ async function sumOccupied(
       and(
         eq(schema.fiatOrder.userId, userId),
         eq(schema.fiatOrder.type, 'payout'),
-        inArray(schema.fiatOrder.status, [...OCCUPYING_FIAT_STATUSES]),
+        inArray(schema.fiatOrder.status, [...WITHDRAWN_FIAT_STATUSES]),
       ),
     )
     .groupBy(schema.fiatOrder.currencyCode)
@@ -209,11 +203,11 @@ async function getTotals(
 ): Promise<WageringTotals & { reportingDecimals: number }> {
   const reporting = await reportingCurrency(db, options.reportingCurrency)
   const wagering = await sumWagering(db, userId, reporting.decimals)
-  const occupied = await sumOccupied(db, userId, reporting.decimals)
+  const withdrawn = await sumWithdrawn(db, userId, reporting.decimals)
   return {
-    occupied,
     reportingDecimals: reporting.decimals,
     wagering,
+    withdrawn,
   }
 }
 
@@ -228,8 +222,8 @@ function cap(
   }
   const capReporting = totals.wagering / BigInt(ratio)
   const remaining =
-    totals.occupied >= capReporting ? 0n : capReporting - totals.occupied
-  return normalizeAmount(remaining, reportingDecimals, requestDecimals)
+    totals.withdrawn >= capReporting ? 0n : capReporting - totals.withdrawn
+  return normalizeDecimals(remaining, reportingDecimals, requestDecimals)
 }
 
 function assertWithinCap(
@@ -243,16 +237,16 @@ function assertWithinCap(
   if (ratio <= 0) {
     return
   }
-  const additionalReporting = normalizeAmount(
+  const additionalReporting = normalizeDecimals(
     additional,
     requestDecimals,
     reportingDecimals,
   )
-  const required = (totals.occupied + additionalReporting) * BigInt(ratio)
+  const required = (totals.withdrawn + additionalReporting) * BigInt(ratio)
   if (required <= totals.wagering) {
     return
   }
-  const shortfall = normalizeAmount(
+  const shortfall = normalizeDecimals(
     required - totals.wagering,
     reportingDecimals,
     requestDecimals,
@@ -274,7 +268,7 @@ export async function getWageringSummary(
     where: eq(schema.currency.code, currency.toUpperCase()),
   })
   if (!active) {
-    throw Object.assign(new Error('Currency not found'), { statusCode: 404 })
+    throw notFound('Currency not found')
   }
   const summary = await getTotals(db, userId, options)
   const wallet = await db.query.wallet.findFirst({
@@ -301,17 +295,9 @@ export async function getWageringSummary(
         ? null
         : formatAmount(withdrawableCap, active.decimals),
     currency: active.code,
-    occupiedAmount: formatAmount(
-      normalizeAmount(
-        summary.occupied,
-        summary.reportingDecimals,
-        active.decimals,
-      ),
-      active.decimals,
-    ),
     ratio: options.ratio,
     wageringAmount: formatAmount(
-      normalizeAmount(
+      normalizeDecimals(
         summary.wagering,
         summary.reportingDecimals,
         active.decimals,
@@ -319,10 +305,18 @@ export async function getWageringSummary(
       active.decimals,
     ),
     withdrawableAmount: formatAmount(withdrawable, active.decimals),
+    withdrawnAmount: formatAmount(
+      normalizeDecimals(
+        summary.withdrawn,
+        summary.reportingDecimals,
+        active.decimals,
+      ),
+      active.decimals,
+    ),
   }
 }
 
-export async function assertWageringAllowed(
+export async function assertWageringAllowedInTransaction(
   tx: WalletTransaction,
   userId: string,
   currency: string,
@@ -332,9 +326,7 @@ export async function assertWageringAllowed(
   if (options.ratio <= 0) {
     return
   }
-  await tx.execute(
-    sql`select pg_advisory_xact_lock(hashtextextended(${`risk:withdraw-wagering:${userId}`}, 0))`,
-  )
+  await advisoryLock(tx, LOCK_KEYS.withdrawWagering(userId))
   const summary = await getTotals(tx, userId, options)
   const requestCurrency = await tx.query.currency.findFirst({
     columns: { decimals: true },

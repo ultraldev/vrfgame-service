@@ -2,14 +2,14 @@ import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
-import { Failure } from '@/lib/schemas'
+import { authenticatedFailures } from '@/lib/schemas'
 import { getWageringSummary } from '@/modules/risk/wagering'
 import { balance, balances, transactions } from '@/modules/wallet/service'
 
 import {
   Item,
   List,
-  Query,
+  CurrencyParams,
   Transactions,
   TransactionsQuery,
   Wagering,
@@ -17,35 +17,24 @@ import {
 } from './schema'
 
 const PREFIX = `${API_PREFIX}/wallet`
-const failures = {
-  400: Failure,
-  401: Failure,
-  403: Failure,
-  409: Failure,
-  500: Failure,
-  503: Failure,
-}
+const failures = authenticatedFailures
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
     handler: (request) => {
       const { user } = fastify.auth.session(request)
-      return balance(fastify.db, user.id, request.query.currency)
+      return balance(fastify.db, user.id, request.params.currency)
     },
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
       operationId: 'getWalletBalance',
-      querystring: Query,
+      params: CurrencyParams,
       response: { 200: Item, ...failures },
     },
-    url: `${PREFIX}/balance`,
+    url: `${PREFIX}/balances/:currency`,
   })
 
   app.route({
@@ -56,7 +45,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listWalletBalances',
+      operationId: 'getWalletBalances',
       response: { 200: List, ...failures },
     },
     url: `${PREFIX}/balances`,
@@ -88,13 +77,12 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listWalletTransactions',
+      operationId: 'getWalletTransactions',
       querystring: TransactionsQuery,
       response: { 200: Transactions, ...failures },
     },
     url: `${PREFIX}/transactions`,
   })
-  done()
 }
 
 export default routes

@@ -1,32 +1,28 @@
 import { createHash, randomUUID } from 'node:crypto'
 
-import { httpErrors } from '@fastify/sensible'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm'
+import type Redis from 'ioredis'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
+import {
+  badRequest,
+  conflict,
+  notFound,
+  serviceUnavailable,
+} from '@/lib/domain-errors'
 import { errorMessage } from '@/lib/errors'
 
 import type { CryptoDepositService } from './crypto/deposit'
 import type { CryptoWithdrawalService } from './crypto/withdrawal'
 import type { FiatDepositService } from './fiat/deposit'
 import type { FiatPayoutService } from './fiat/payout'
-import type { FiatRefundService } from './fiat/refund'
-import type {
-  KuCoinDepositEvent,
-  KuCoinPayAdapter,
-  KuCoinWithdrawalEvent,
-} from './providers/kucoin/adapter'
-import { ZeffraAdapter } from './providers/zeffra/adapter'
-import type { ZeffraEvent } from './providers/zeffra/types'
+import { handleRefundEvent } from './fiat/refund'
+import type { PaymentEvent } from './port'
+import type { CryptoProviders, FiatProviders } from './registry'
+import { transitionSources } from './state'
 
 type PaymentEventType = 'deposit' | 'refund' | 'withdrawal'
-
-const FIAT_EVENT_TYPES = {
-  deposit: 'deposit',
-  payout: 'withdrawal',
-  refund: 'refund',
-} as const satisfies Record<ZeffraEvent['type'], PaymentEventType>
 
 interface StoredPaymentEvent {
   dedupeKey: string
@@ -35,137 +31,198 @@ interface StoredPaymentEvent {
   providerPayload: Record<string, unknown>
 }
 
+type StoredEventClaim =
+  | { event: typeof schema.paymentWebhookEvent.$inferSelect; kind: 'claimed' }
+  | { event: typeof schema.paymentWebhookEvent.$inferSelect; kind: 'duplicate' }
+
 interface PaymentWebhookServiceOptions {
-  cryptoAdapter: KuCoinPayAdapter
   cryptoDeposit: CryptoDepositService
+  cryptoProviders: CryptoProviders
   cryptoWithdrawal: CryptoWithdrawalService
   db: Db
-  fiatAdapter: ZeffraAdapter
   fiatDeposit: FiatDepositService
   fiatPayout: FiatPayoutService
-  fiatRefund: FiatRefundService
+  fiatProviders: FiatProviders
+  redis: Pick<Redis, 'publish'>
 }
 
 function payloadHash(payload: unknown) {
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex')
 }
 
-function cryptoStoredEvent(
-  event: KuCoinDepositEvent | KuCoinWithdrawalEvent,
-): StoredPaymentEvent {
-  const eventType = event.type === 'deposit' ? 'deposit' : 'withdrawal'
-  const reference =
-    event.type === 'deposit'
-      ? (event.providerTxId ?? event.providerOrderId ?? event.requestId ?? '')
-      : (event.requestId ?? event.providerBatchId ?? '')
+/** Provider-side identifier that makes a repeated callback a duplicate. */
+function eventReference(event: PaymentEvent) {
+  if (event.type === 'deposit') {
+    return event.providerTxId ?? event.providerOrderId ?? event.merchantOrderNo
+  }
+  if (event.type === 'withdrawal') {
+    return (
+      event.providerBatchId ?? event.providerOrderId ?? event.merchantOrderNo
+    )
+  }
+  return event.providerOrderId
+}
+
+/**
+ * Builds the dedupe key for a rail-neutral event. It is derived only from port
+ * fields, so a new provider needs no entry here.
+ */
+function storedEvent(event: PaymentEvent): StoredPaymentEvent {
+  const reference = eventReference(event)
   return {
-    dedupeKey: `${eventType}:${event.status}:${reference}`,
-    eventType,
-    providerEventId:
-      event.type === 'deposit'
-        ? (event.providerTxId ?? event.providerOrderId ?? event.requestId)
-        : (event.requestId ?? event.providerBatchId),
+    dedupeKey: `${event.type}:${event.status}:${reference}`,
+    eventType: event.type,
+    providerEventId: reference || undefined,
     providerPayload: event.providerPayload,
   }
 }
 
-function fiatStoredEvent(event: ZeffraEvent): StoredPaymentEvent {
-  const eventType = FIAT_EVENT_TYPES[event.type]
-  return {
-    dedupeKey: `${eventType}:${event.status}:${event.providerOrderNo}`,
-    eventType,
-    providerEventId: `${event.type}:${event.providerOrderNo}`,
-    providerPayload: event.providerPayload,
+const STALE_PROCESSING_MS = 5 * 60 * 1000
+/**
+ * A callback that keeps failing is retried by the provider, not by us. Bounding
+ * reclaim attempts stops a poisoned payload from being reprocessed forever.
+ */
+const MAX_EVENT_ATTEMPTS = 10
+
+/**
+ * Predicate that decides whether this worker may take ownership of an existing
+ * event row. It is exported so its SQL can be asserted directly: the
+ * atomicity of the claim depends on every clause being present in the single
+ * UPDATE.
+ */
+export function claimableEventPredicate(
+  providerId: string,
+  dedupeKey: string,
+  now = Date.now(),
+) {
+  const predicate = and(
+    eq(schema.paymentWebhookEvent.providerId, providerId),
+    eq(schema.paymentWebhookEvent.dedupeKey, dedupeKey),
+    sql`${schema.paymentWebhookEvent.attemptCount} < ${MAX_EVENT_ATTEMPTS}`,
+    or(
+      inArray(
+        schema.paymentWebhookEvent.processingStatus,
+        transitionSources('webhookEvent', 'processing'),
+      ),
+      and(
+        eq(schema.paymentWebhookEvent.processingStatus, 'processing'),
+        // Rows claimed before this column existed have no `claimed_at`; they are
+        // stale by definition and must stay re-claimable.
+        or(
+          isNull(schema.paymentWebhookEvent.claimedAt),
+          lt(
+            schema.paymentWebhookEvent.claimedAt,
+            new Date(now - STALE_PROCESSING_MS),
+          ),
+        ),
+      ),
+    ),
+  )
+  if (!predicate) {
+    throw new Error('Payment webhook claim predicate is empty')
   }
+  return predicate
+}
+
+export function existingWebhookEventDisposition(
+  processingStatus: string,
+  attemptCount: number,
+) {
+  if (processingStatus === 'processed' || processingStatus === 'ignored') {
+    return 'duplicate' as const
+  }
+  if (attemptCount >= MAX_EVENT_ATTEMPTS) {
+    return 'exhausted' as const
+  }
+  if (processingStatus === 'processing') {
+    return 'in_progress' as const
+  }
+  return 'retryable' as const
 }
 
 export class PaymentWebhookService {
-  private readonly cryptoAdapter: KuCoinPayAdapter
   private readonly cryptoDeposit: CryptoDepositService
+  private readonly cryptoProviders: CryptoProviders
   private readonly cryptoWithdrawal: CryptoWithdrawalService
   private readonly db: Db
-  private readonly fiatAdapter: ZeffraAdapter
   private readonly fiatDeposit: FiatDepositService
   private readonly fiatPayout: FiatPayoutService
-  private readonly fiatRefund: FiatRefundService
+  private readonly fiatProviders: FiatProviders
+  private readonly redis: Pick<Redis, 'publish'>
 
   constructor(options: PaymentWebhookServiceOptions) {
-    this.cryptoAdapter = options.cryptoAdapter
     this.cryptoDeposit = options.cryptoDeposit
+    this.cryptoProviders = options.cryptoProviders
     this.cryptoWithdrawal = options.cryptoWithdrawal
     this.db = options.db
-    this.fiatAdapter = options.fiatAdapter
     this.fiatDeposit = options.fiatDeposit
     this.fiatPayout = options.fiatPayout
-    this.fiatRefund = options.fiatRefund
+    this.fiatProviders = options.fiatProviders
+    this.redis = options.redis
   }
 
-  async handleCryptoPay(
+  /**
+   * Single entry point for every provider on both rails. Adding a provider is a
+   * registry entry, not a new method plus a new route plus a new switch branch.
+   */
+  async handle(
+    providerCode: string,
     rawBody: Buffer,
     headers: Record<string, string | undefined>,
   ) {
-    const result = this.cryptoAdapter.verifyWebhook(rawBody, headers)
-    const provider = await this.provider(this.cryptoAdapter.providerCode)
-    const events = result.events ?? []
-    if (result.eventType === 'offchain_payment' || events.length === 0) {
-      await this.recordIgnored(provider.id, result.payload)
+    const adapter =
+      this.cryptoProviders.find(providerCode) ??
+      this.fiatProviders.find(providerCode)
+    if (!adapter) {
+      throw notFound(`Unknown payment provider '${providerCode}'`)
+    }
+    if (!adapter.verifyWebhook(rawBody, headers)) {
+      throw badRequest('Invalid payment callback signature')
+    }
+    const parsed = adapter.parseWebhook(rawBody)
+    const provider = await this.provider(adapter.code)
+    if (parsed.events.length === 0) {
+      await this.recordIgnored(provider.id, parsed.payload)
       return { duplicate: false, ignored: true, processed: 0 }
     }
 
     let processed = 0
     let duplicate = false
-    for (const event of events) {
-      const notification = cryptoStoredEvent(event)
-      const stored = await this.storeEvent(provider.id, notification)
-      if (!stored) {
+    for (const event of parsed.events) {
+      const stored = await this.storeEvent(provider.id, storedEvent(event))
+      if (stored.kind === 'duplicate') {
         duplicate = true
         continue
       }
-      await this.processEvent(stored, async () => {
-        await (event.type === 'deposit'
-          ? this.cryptoDeposit.handleDepositEvent(provider.id, event)
-          : this.cryptoWithdrawal.handleWithdrawalEvent(provider.id, event))
-      })
+      await this.processEvent(stored.event, () =>
+        this.dispatch(provider.id, event),
+      )
       processed += 1
     }
     return { duplicate, ignored: false, processed }
   }
 
-  async handleZeffra(
-    rawBody: Buffer,
-    headers: Record<string, string | undefined>,
-  ) {
-    if (!this.fiatAdapter.verifyWebhook(rawBody, headers)) {
-      throw httpErrors.badRequest('Invalid Zeffra callback signature')
-    }
-    const event = ZeffraAdapter.parseWebhook(rawBody)
-    const provider = await this.provider(this.fiatAdapter.providerCode)
-    const stored = await this.storeEvent(provider.id, fiatStoredEvent(event))
-    if (!stored) {
-      return { duplicate: true, ignored: false, processed: 0 }
-    }
-    await this.processEvent(stored, () =>
-      this.handleFiatEvent(provider.id, event),
-    )
-    return { duplicate: false, ignored: false, processed: 1 }
-  }
-
-  private async handleFiatEvent(providerId: string, event: ZeffraEvent) {
+  /** Rail-neutral dispatch: the event's own `type` decides the flow. */
+  private async dispatch(providerId: string, event: PaymentEvent) {
     switch (event.type) {
       case 'deposit': {
-        await this.fiatDeposit.handleDepositEvent(providerId, event)
+        await (event.asset
+          ? this.cryptoDeposit.handleDepositEvent(providerId, event)
+          : this.fiatDeposit.handleDepositEvent(providerId, event))
         return
       }
-      case 'payout': {
-        await this.fiatPayout.handlePayoutEvent(providerId, event)
+      case 'withdrawal': {
+        await (event.asset
+          ? this.cryptoWithdrawal.handleWithdrawalEvent(providerId, event)
+          : this.fiatPayout.handlePayoutEvent(providerId, event))
         return
       }
       case 'refund': {
-        await this.fiatRefund.handleRefundEvent(providerId, event)
+        await handleRefundEvent(this.db, this.redis, providerId, event)
         return
       }
       default: {
-        throw new Error('Unsupported Zeffra event')
+        throw new Error('Unsupported payment event')
       }
     }
   }
@@ -175,30 +232,67 @@ export class PaymentWebhookService {
       where: eq(schema.paymentProvider.code, providerCode),
     })
     if (!provider) {
-      throw httpErrors.notFound('Payment provider not found')
+      throw notFound('Payment provider not found')
     }
     return provider
   }
 
+  /**
+   * Runs the provider-specific side effect for a claimed event.
+   *
+   * The claim token acquired in `storeEvent` is re-checked on every completion
+   * write: if a stale worker was replaced while it was dispatching, its late
+   * write is a no-op and the event stays owned by the worker that took over.
+   */
   private async processEvent(
     stored: typeof schema.paymentWebhookEvent.$inferSelect,
     handle: () => Promise<void>,
   ) {
+    const claimToken = stored.claimToken
+    if (!claimToken) {
+      throw new Error('Payment webhook event was not claimed')
+    }
     try {
       await handle()
       await this.db
         .update(schema.paymentWebhookEvent)
-        .set({ processedAt: new Date(), processingStatus: 'processed' })
-        .where(eq(schema.paymentWebhookEvent.id, stored.id))
+        .set({
+          claimToken: null,
+          processedAt: new Date(),
+          processingError: null,
+          processingStatus: 'processed',
+        })
+        .where(
+          and(
+            eq(schema.paymentWebhookEvent.id, stored.id),
+            eq(schema.paymentWebhookEvent.claimToken, claimToken),
+            inArray(
+              schema.paymentWebhookEvent.processingStatus,
+              transitionSources('webhookEvent', 'processed'),
+            ),
+          ),
+        )
     } catch (error) {
+      // A worker that already lost its claim must not downgrade the event; the
+      // current owner decides the final status.
       await this.db
         .update(schema.paymentWebhookEvent)
         .set({
+          claimToken: null,
           processedAt: new Date(),
           processingError: errorMessage(error).slice(0, 500),
           processingStatus: 'failed',
         })
-        .where(eq(schema.paymentWebhookEvent.id, stored.id))
+        .where(
+          and(
+            eq(schema.paymentWebhookEvent.id, stored.id),
+            eq(schema.paymentWebhookEvent.claimToken, claimToken),
+            inArray(
+              schema.paymentWebhookEvent.processingStatus,
+              transitionSources('webhookEvent', 'failed'),
+            ),
+          ),
+        )
       throw error
     }
   }
@@ -229,11 +323,27 @@ export class PaymentWebhookService {
       })
   }
 
-  private async storeEvent(providerId: string, event: StoredPaymentEvent) {
+  /**
+   * Atomically claims an event row for this worker.
+   *
+   * Every write that can hand a row to a worker is a conditional UPDATE, so two
+   * concurrent callbacks cannot both observe the same retryable state and both
+   * dispatch the settlement. The first write sets a fresh claim token; the loser
+   * matches zero rows and returns `null`, which the caller reports as a
+   * duplicate.
+   */
+  private async storeEvent(
+    providerId: string,
+    event: StoredPaymentEvent,
+  ): Promise<StoredEventClaim> {
     const hash = payloadHash(event.providerPayload)
-    const [stored] = await this.db
+    const claimToken = randomUUID()
+    const [inserted] = await this.db
       .insert(schema.paymentWebhookEvent)
       .values({
+        attemptCount: 1,
+        claimToken,
+        claimedAt: new Date(),
         dedupeKey: event.dedupeKey,
         eventType: event.eventType,
         id: randomUUID(),
@@ -251,8 +361,31 @@ export class PaymentWebhookService {
         ],
       })
       .returning()
-    if (stored) {
-      return stored
+    if (inserted) {
+      return { event: inserted, kind: 'claimed' }
+    }
+
+    // Retryable predecessors: `received`/`failed` were never owned by a live
+    // worker, and a `processing` row can be re-claimed only once its worker is
+    // presumed dead. The predicate repeats the staleness check in SQL so the
+    // claim is a single atomic statement.
+    const [claimed] = await this.db
+      .update(schema.paymentWebhookEvent)
+      .set({
+        attemptCount: sql`${schema.paymentWebhookEvent.attemptCount} + 1`,
+        claimToken,
+        claimedAt: new Date(),
+        payload: event.providerPayload,
+        payloadHash: hash,
+        processedAt: null,
+        processingError: null,
+        processingStatus: 'processing',
+        signatureValid: true,
+      })
+      .where(claimableEventPredicate(providerId, event.dedupeKey))
+      .returning()
+    if (claimed) {
+      return { event: claimed, kind: 'claimed' }
     }
 
     const existing = await this.db.query.paymentWebhookEvent.findFirst({
@@ -262,30 +395,21 @@ export class PaymentWebhookService {
       ),
     })
     if (!existing) {
-      return null
+      throw conflict('Payment event claim was lost')
     }
-    const staleProcessing =
-      existing.processingStatus === 'processing' &&
-      existing.receivedAt.getTime() < Date.now() - 5 * 60 * 1000
-    if (
-      existing.processingStatus !== 'failed' &&
-      existing.processingStatus !== 'received' &&
-      !staleProcessing
-    ) {
-      return null
+    const disposition = existingWebhookEventDisposition(
+      existing.processingStatus,
+      existing.attemptCount,
+    )
+    if (disposition === 'duplicate') {
+      return { event: existing, kind: 'duplicate' }
     }
-    const [retried] = await this.db
-      .update(schema.paymentWebhookEvent)
-      .set({
-        payload: event.providerPayload,
-        payloadHash: hash,
-        processedAt: null,
-        processingError: null,
-        processingStatus: 'processing',
-        signatureValid: true,
-      })
-      .where(eq(schema.paymentWebhookEvent.id, existing.id))
-      .returning()
-    return retried ?? null
+    if (disposition === 'exhausted') {
+      throw serviceUnavailable('Payment event retry budget is exhausted')
+    }
+    if (disposition === 'retryable') {
+      throw conflict('Payment event claim was lost')
+    }
+    throw conflict('Payment event is still processing')
   }
 }

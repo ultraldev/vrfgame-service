@@ -80,8 +80,14 @@ export class RankingRuntime {
     }
 
     const rewards = await payPendingRankingRewards(this.db, this.redis)
-    if (rewards.paid > 0 || rewards.failed > 0) {
+    if (rewards.paid > 0 || rewards.failed > 0 || rewards.released > 0) {
       this.logger.info(rewards, 'Ranking rewards processed')
+    }
+    if (rewards.stuck > 0) {
+      this.logger.error(
+        { stuck: rewards.stuck },
+        'Ranking rewards exhausted their payout attempts and need review',
+      )
     }
   }
 }

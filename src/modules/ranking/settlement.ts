@@ -1,11 +1,12 @@
-import { and, asc, desc, eq, inArray, lte, lt, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gte, inArray, lte, lt, sql } from 'drizzle-orm'
 import type Redis from 'ioredis'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import { errorMessage } from '@/lib/errors'
+import { advisoryLock, LOCK_KEYS } from '@/lib/locks'
 import { parseAmount } from '@/lib/money'
-import { creditPromotionGrantInTransaction } from '@/modules/promotion/service'
+import { creditPromotionGrantInTransaction } from '@/modules/promotion/grant'
 import {
   addPromotionWindow,
   NEW_USER_CASHBACK_WINDOW_MS,
@@ -13,6 +14,7 @@ import {
   NEW_USER_LEADERBOARD_CURRENCY,
   NEW_USER_LEADERBOARD_GRANT_TYPE,
 } from '@/modules/promotion/util'
+import { BONUS_HOLD_RISK_TYPES } from '@/modules/risk/util'
 import { creditInTransaction } from '@/modules/wallet/ledger'
 import { ensureWallet, publishWalletBalance } from '@/modules/wallet/service'
 import { WALLET_REFERENCES } from '@/modules/wallet/util'
@@ -36,15 +38,12 @@ const SETTLED_GAME_STATUSES = ['settled', 'cashed_out', 'lost'] as const
 const MAX_CATCH_UP_PERIODS = 31
 const MAX_DUE_PERIODS = 10
 const MAX_PENDING_REWARDS = 100
+const MAX_REWARD_ATTEMPTS = 10
 
 interface RankingSummary {
   betCount: number
   userId: string
   wagered: bigint
-}
-
-function rankingLockKey(type: RankingPeriod, bucketDate: string) {
-  return `ranking:${type}:${bucketDate}`
 }
 
 async function groupedWageringRows(
@@ -119,7 +118,8 @@ async function summarizeWagering(
   const rows = await groupedWageringRows(db, config.type, bucketDate)
   const userIds = [...new Set(rows.map((row) => row.userId))]
   if (userIds.length === 0) {
-    return { entries: [] as RankingSummary[], grossWagered: 0n }
+    const entries: RankingSummary[] = []
+    return { entries, grossWagered: 0n }
   }
 
   const [users, exclusions, currencies] = await Promise.all([
@@ -197,9 +197,7 @@ export async function rebuildRankingPeriod(
   )
 
   return db.transaction(async (tx) => {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${rankingLockKey(config.type, bucketDate)}, 0))`,
-    )
+    await advisoryLock(tx, LOCK_KEYS.rankingPeriod(config.type, bucketDate))
     const [existing] = await tx
       .select({ status: schema.rankingPeriod.status })
       .from(schema.rankingPeriod)
@@ -339,9 +337,7 @@ export function finalizeRankingPeriod(
   now = new Date(),
 ) {
   return db.transaction(async (tx) => {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${rankingLockKey(config.type, bucketDate)}, 0))`,
-    )
+    await tx.execute(sql`select 1`)
     const [period] = await tx
       .select()
       .from(schema.rankingPeriod)
@@ -566,6 +562,35 @@ async function payRankingReward(
       return null
     }
 
+    const hold = await tx.query.riskEvent.findFirst({
+      columns: { id: true, type: true },
+      where: and(
+        eq(schema.riskEvent.userId, locked.userId),
+        inArray(schema.riskEvent.type, [...BONUS_HOLD_RISK_TYPES]),
+        inArray(schema.riskEvent.status, ['open', 'reviewing']),
+      ),
+    })
+    if (hold) {
+      // Freeze the reward instead of paying it out while a bonus-abuse review
+      // is open. `heldReason` finally has a writer; releasing the hold is an
+      // operator action that flips the rows back to `pending`.
+      await tx
+        .update(schema.rankingReward)
+        .set({
+          attempts: sql`${schema.rankingReward.attempts} + 1`,
+          heldReason: `risk_event:${hold.type}`,
+          status: 'held',
+        })
+        .where(
+          and(
+            eq(schema.rankingReward.periodType, locked.periodType),
+            eq(schema.rankingReward.bucketDate, locked.bucketDate),
+            eq(schema.rankingReward.rank, locked.rank),
+          ),
+        )
+      return null
+    }
+
     const wallet = await ensureWallet(tx, locked.userId, locked.currency)
     const mutation = await creditInTransaction(tx, {
       amount: locked.amount,
@@ -609,6 +634,49 @@ async function payRankingReward(
   return Boolean(result)
 }
 
+/**
+ * A reward is frozen while the player has an open bonus-abuse risk event. Once
+ * the hold is resolved the reward must become payable again, otherwise the
+ * player's ranking prize would be lost with no way to claim it.
+ */
+async function releaseHeldRewards(db: Db) {
+  const held = await db.query.rankingReward.findMany({
+    columns: { bucketDate: true, periodType: true, rank: true, userId: true },
+    limit: MAX_PENDING_REWARDS,
+    where: eq(schema.rankingReward.status, 'held'),
+  })
+  let released = 0
+  for (const reward of held) {
+    const hold = await db.query.riskEvent.findFirst({
+      columns: { id: true },
+      where: and(
+        eq(schema.riskEvent.userId, reward.userId),
+        inArray(schema.riskEvent.type, [...BONUS_HOLD_RISK_TYPES]),
+        inArray(schema.riskEvent.status, ['open', 'reviewing']),
+      ),
+    })
+    if (hold) {
+      continue
+    }
+    const [updated] = await db
+      .update(schema.rankingReward)
+      .set({ heldReason: null, status: 'pending' })
+      .where(
+        and(
+          eq(schema.rankingReward.periodType, reward.periodType),
+          eq(schema.rankingReward.bucketDate, reward.bucketDate),
+          eq(schema.rankingReward.rank, reward.rank),
+          eq(schema.rankingReward.status, 'held'),
+        ),
+      )
+      .returning({ rank: schema.rankingReward.rank })
+    if (updated) {
+      released += 1
+    }
+  }
+  return released
+}
+
 export async function payPendingRankingRewards(
   db: Db,
   redis: Pick<Redis, 'publish'>,
@@ -617,6 +685,17 @@ export async function payPendingRankingRewards(
     limit: MAX_PENDING_REWARDS,
     orderBy: [asc(schema.rankingReward.createdAt)],
     where: eq(schema.rankingReward.status, 'pending'),
+  })
+  // Rewards stuck behind repeated payout failures are surfaced instead of being
+  // retried silently forever; operators can inspect `last_error`.
+  const released = await releaseHeldRewards(db)
+  const stuck = await db.query.rankingReward.findMany({
+    columns: { rank: true },
+    limit: 50,
+    where: and(
+      eq(schema.rankingReward.status, 'pending'),
+      gte(schema.rankingReward.attempts, MAX_REWARD_ATTEMPTS),
+    ),
   })
   let paid = 0
   let failed = 0
@@ -642,5 +721,11 @@ export async function payPendingRankingRewards(
         )
     }
   }
-  return { attempted: rewards.length, failed, paid }
+  return {
+    attempted: rewards.length,
+    failed,
+    paid,
+    released,
+    stuck: stuck.length,
+  }
 }

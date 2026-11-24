@@ -1,3 +1,5 @@
+import { floorBps } from '@/lib/money'
+
 export const NEW_USER_DEPOSIT_WINDOW_MS = 2 * 60 * 60 * 1000
 export const NEW_USER_CASHBACK_WINDOW_MS = 72 * 60 * 60 * 1000
 export const NEW_USER_CASHBACK_BPS = 200
@@ -14,7 +16,6 @@ export const NEW_USER_DEPOSIT_BONUS_PRESETS = [
 
 export const NEW_USER_DEPOSIT_GRANT_TYPE = 'new_user_deposit_bonus'
 export const NEW_USER_DEPOSIT_PROMOTION_CODE = 'new-user-deposit-bonus'
-
 export function addPromotionWindow(start: Date, windowMs: number) {
   return new Date(start.getTime() + windowMs)
 }
@@ -42,8 +43,8 @@ export function newUserActivityStatus(
 }
 
 export function isPromotionCurrency(currency: string) {
-  return NEW_USER_PROMOTION_CURRENCIES.includes(
-    currency as (typeof NEW_USER_PROMOTION_CURRENCIES)[number],
+  return NEW_USER_PROMOTION_CURRENCIES.some(
+    (promotionCurrency) => promotionCurrency === currency,
   )
 }
 
@@ -54,6 +55,10 @@ export function findDepositBonusPreset(amount: bigint, decimals: number) {
   )
 }
 
+/**
+ * Truncating basis-point share, re-exported so promotion call sites keep their
+ * domain-specific name while the math lives in the shared money helpers.
+ */
 export function computeBpsAmount(amount: bigint, bps: number) {
-  return (amount * BigInt(bps)) / 10_000n
+  return floorBps(amount, bps)
 }

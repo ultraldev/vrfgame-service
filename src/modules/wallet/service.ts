@@ -18,7 +18,8 @@ import type Redis from 'ioredis'
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import { currency } from '@/lib/currency'
-import { decodeCursor, encodeCursor } from '@/lib/cursor'
+import { decodeCursor, pageFromRows } from '@/lib/cursor'
+import { conflict } from '@/lib/domain-errors'
 import { formatAmount } from '@/lib/money'
 import { REALTIME_CHANNEL, SOCKET_EVENTS } from '@/lib/socket-events'
 
@@ -77,9 +78,7 @@ export async function ensureWallet(db: Db, userId: string, code: string) {
     ),
   })
   if (!wallet) {
-    throw Object.assign(new Error('Failed to create wallet'), {
-      statusCode: 409,
-    })
+    throw conflict('Failed to create wallet')
   }
   return wallet
 }
@@ -246,7 +245,7 @@ export async function transactions(
       desc(schema.walletTransaction.id),
     )
     .limit(query.limit + 1)
-  const page = rows.slice(0, query.limit)
+  const { nextCursor, page } = pageFromRows(rows, query.limit)
   const items = page.map((row) => {
     const wallet = walletById.get(row.walletId)
     const active = wallet ? currencyByCode.get(wallet.currency) : undefined
@@ -268,16 +267,8 @@ export async function transactions(
       type: transactionType(row.referenceType),
     }
   })
-  const last = page.at(-1)
-
   return {
     items,
-    nextCursor:
-      rows.length > query.limit && last
-        ? encodeCursor({
-            createdAt: last.createdAt.toISOString(),
-            id: last.id,
-          })
-        : null,
+    nextCursor,
   }
 }

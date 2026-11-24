@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 
-import { httpErrors } from '@fastify/sensible'
 import { and, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm'
 import type { SQL } from 'drizzle-orm'
 import type Redis from 'ioredis'
@@ -8,24 +7,36 @@ import type Redis from 'ioredis'
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import { currency as findCurrency } from '@/lib/currency'
-import { decodeCursor, encodeCursor } from '@/lib/cursor'
+import { decodeCursor, pageFromRows } from '@/lib/cursor'
+import {
+  badRequest,
+  conflict,
+  notFound,
+  serviceUnavailable,
+} from '@/lib/domain-errors'
 import { errorMessage } from '@/lib/errors'
-import { formatAmount, parseAmount } from '@/lib/money'
-import { creditInTransaction } from '@/modules/wallet/ledger'
+import { advisoryLock, LOCK_KEYS } from '@/lib/locks'
+import { ceilBps, formatAmount, parseAmount } from '@/lib/money'
+import { assertDepositWithinDailyLimitInTransaction } from '@/modules/risk/service'
+import {
+  creditInTransaction,
+  debitInTransaction,
+} from '@/modules/wallet/ledger'
 import { ensureWallet, publishWalletBalance } from '@/modules/wallet/service'
 import { WALLET_REFERENCES } from '@/modules/wallet/util'
 
-import type {
-  KuCoinDepositEvent,
-  KuCoinPayAdapter,
-} from '../providers/kucoin/adapter'
+import type { DepositEvent } from '../port'
+import { findProviderById } from '../registry'
+import type { CryptoProviders } from '../registry'
 import { requireEnabledCryptoRoute } from '../service'
-import { ceilBps, hashPaymentRequest } from '../util'
+import { transitionSources } from '../state'
+import { hashPaymentRequest } from '../util'
 import { Deposit } from './schema'
 import type { DepositHistoryFilters, DepositResponse } from './schema'
 
 const ACTIVE_DEPOSIT_STATUSES = ['creating', 'pending', 'processing'] as const
 const MAX_ACTIVE_DEPOSIT_ORDERS = 5
+const MAX_RECONCILE_ATTEMPTS = 50
 
 type CryptoDepositRow = typeof schema.cryptoDeposit.$inferSelect
 
@@ -36,8 +47,8 @@ interface CreateDepositInput {
 }
 
 interface CryptoDepositServiceOptions {
-  adapter: KuCoinPayAdapter
   db: Db
+  providers: CryptoProviders
   redis: Pick<Redis, 'publish'>
 }
 
@@ -76,31 +87,38 @@ async function depositResponse(
 
 function assertDepositEventMatches(
   order: CryptoDepositRow,
-  event: KuCoinDepositEvent,
+  event: DepositEvent,
 ) {
-  if (order.chain !== event.chain || order.symbol !== event.symbol) {
-    throw httpErrors.badRequest('Deposit callback asset mismatch')
+  if (
+    event.asset &&
+    (order.chain !== event.asset.chain || order.symbol !== event.asset.symbol)
+  ) {
+    throw badRequest('Deposit callback asset mismatch')
   }
-  if (order.address && event.address && order.address !== event.address) {
-    throw httpErrors.badRequest('Deposit callback address mismatch')
+  if (
+    order.address &&
+    event.destination &&
+    order.address !== event.destination
+  ) {
+    throw badRequest('Deposit callback address mismatch')
   }
   if (
     order.providerOrderId &&
     event.providerOrderId &&
     order.providerOrderId !== event.providerOrderId
   ) {
-    throw httpErrors.badRequest('Deposit callback order mismatch')
+    throw badRequest('Deposit callback order mismatch')
   }
 }
 
 export class CryptoDepositService {
-  private readonly adapter: KuCoinPayAdapter
   private readonly db: Db
+  private readonly providers: CryptoProviders
   private readonly redis: Pick<Redis, 'publish'>
 
   constructor(options: CryptoDepositServiceOptions) {
-    this.adapter = options.adapter
     this.db = options.db
+    this.providers = options.providers
     this.redis = options.redis
   }
 
@@ -110,13 +128,11 @@ export class CryptoDepositService {
       requestedCurrency,
       'deposit',
     )
-    if (selection.provider.code !== this.adapter.providerCode) {
-      throw httpErrors.serviceUnavailable('Crypto deposit provider unavailable')
-    }
     const { currency, provider, route } = selection
+    const adapter = this.providers.require(provider.code)
     return {
       chain: route.chain,
-      configured: this.adapter.isConfigured(),
+      configured: adapter.isConfigured(),
       currency: currency.code,
       decimals: currency.decimals,
       maxDepositAmount:
@@ -140,22 +156,22 @@ export class CryptoDepositService {
       input.currency,
       'deposit',
     )
-    if (selection.provider.code !== this.adapter.providerCode) {
-      throw httpErrors.serviceUnavailable('Crypto deposit provider unavailable')
-    }
-    if (!this.adapter.isConfigured()) {
-      throw httpErrors.serviceUnavailable('KuCoin Pay is not configured')
-    }
     const { currency, provider, route } = selection
+    const adapter = this.providers.require(provider.code)
+    if (!adapter.isConfigured()) {
+      throw serviceUnavailable(
+        `Payment provider '${provider.code}' is not configured`,
+      )
+    }
     const amount = parseAmount(input.amount, currency.decimals)
     if (amount <= 0n) {
-      throw httpErrors.badRequest('Deposit amount must be positive')
+      throw badRequest('Deposit amount must be positive')
     }
     if (route.minDepositAmount !== null && amount < route.minDepositAmount) {
-      throw httpErrors.badRequest('Deposit amount is below the route minimum')
+      throw badRequest('Deposit amount is below the route minimum')
     }
     if (route.maxDepositAmount !== null && amount > route.maxDepositAmount) {
-      throw httpErrors.badRequest('Deposit amount exceeds the route maximum')
+      throw badRequest('Deposit amount exceeds the route maximum')
     }
 
     const requestHash = hashPaymentRequest({
@@ -172,7 +188,7 @@ export class CryptoDepositService {
     })
     if (existing) {
       if (existing.requestHash !== requestHash) {
-        throw httpErrors.conflict(
+        throw conflict(
           'Idempotency key was already used with different parameters',
         )
       }
@@ -182,8 +198,9 @@ export class CryptoDepositService {
     const orderId = randomUUID()
     const platformFee = ceilBps(amount, route.depositFeeRateBps)
     const [created] = await this.db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`deposit-orders:${userId}:${currency.code}`}, 0))`,
+      await advisoryLock(
+        tx,
+        LOCK_KEYS.cryptoDepositOrders(userId, currency.code),
       )
       const activeOrders = await tx.query.cryptoDeposit.findMany({
         columns: { id: true },
@@ -198,7 +215,7 @@ export class CryptoDepositService {
         ),
       })
       if (activeOrders.length >= MAX_ACTIVE_DEPOSIT_ORDERS) {
-        throw httpErrors.badRequest(
+        throw badRequest(
           `You can have at most ${MAX_ACTIVE_DEPOSIT_ORDERS} active deposit orders`,
         )
       }
@@ -237,10 +254,10 @@ export class CryptoDepositService {
         ),
       })
       if (!raced) {
-        throw httpErrors.conflict('Deposit order claim failed')
+        throw conflict('Deposit order claim failed')
       }
       if (raced.requestHash !== requestHash) {
-        throw httpErrors.conflict(
+        throw conflict(
           'Idempotency key was already used with different parameters',
         )
       }
@@ -248,28 +265,40 @@ export class CryptoDepositService {
     }
 
     try {
-      const result = await this.adapter.createDeposit({
+      const result = await adapter.createDeposit({
         amount,
-        chain: route.chain,
+        asset: { chain: route.chain, symbol: route.symbol },
         currency: currency.code,
-        decimals: currency.decimals,
+        decimals: adapter.assetDecimals(currency.code) || currency.decimals,
         requestId: orderId,
-        symbol: route.symbol,
       })
       const [updated] = await this.db
         .update(schema.cryptoDeposit)
         .set({
-          address: result.address,
-          appPayUrl: result.appPayUrl ?? null,
+          address: result.address ?? undefined,
+          appPayUrl: result.redirectUrl,
           expiresAt: result.expiresAt,
           providerOrderId: result.providerOrderId,
           providerPayload: result.providerPayload,
           status: 'pending',
         })
-        .where(eq(schema.cryptoDeposit.id, orderId))
+        .where(
+          and(
+            eq(schema.cryptoDeposit.id, orderId),
+            eq(schema.cryptoDeposit.status, 'creating'),
+          ),
+        )
         .returning()
       if (!updated) {
-        throw new Error('Failed to update deposit order')
+        // A webhook or the reconciler already advanced this order; surface the
+        // current state instead of overwriting a settled deposit.
+        const current = await this.db.query.cryptoDeposit.findFirst({
+          where: eq(schema.cryptoDeposit.id, orderId),
+        })
+        if (!current) {
+          throw new Error('Failed to load deposit order')
+        }
+        return depositResponse(this.db, current)
       }
       return depositResponse(this.db, updated)
     } catch (error) {
@@ -279,7 +308,12 @@ export class CryptoDepositService {
           failureReason: errorMessage(error).slice(0, 500),
           status: 'failed',
         })
-        .where(eq(schema.cryptoDeposit.id, orderId))
+        .where(
+          and(
+            eq(schema.cryptoDeposit.id, orderId),
+            eq(schema.cryptoDeposit.status, 'creating'),
+          ),
+        )
       throw error
     }
   }
@@ -292,7 +326,7 @@ export class CryptoDepositService {
       ),
     })
     if (!row) {
-      throw httpErrors.notFound('Deposit not found')
+      throw notFound('Deposit not found')
     }
     return depositResponse(this.db, row)
   }
@@ -321,19 +355,12 @@ export class CryptoDepositService {
       ],
       where: and(...filters),
     })
-    const page = rows.slice(0, query.limit)
-    const last = page.at(-1)
+    const { nextCursor, page } = pageFromRows(rows, query.limit)
     return {
       items: await Promise.all(
         page.map((row) => depositResponse(this.db, row)),
       ),
-      nextCursor:
-        rows.length > query.limit && last
-          ? encodeCursor({
-              createdAt: last.createdAt.toISOString(),
-              id: last.id,
-            })
-          : null,
+      nextCursor,
     }
   }
 
@@ -353,10 +380,6 @@ export class CryptoDepositService {
   }
 
   async reconcileDeposits() {
-    if (!this.adapter.isConfigured()) {
-      return 0
-    }
-    const providerId = await this.providerId()
     const rows = await this.db.query.cryptoDeposit.findMany({
       limit: 20,
       orderBy: [schema.cryptoDeposit.createdAt],
@@ -368,15 +391,26 @@ export class CryptoDepositService {
         ]),
         isNull(schema.cryptoDeposit.ledgerTransactionId),
         sql`${schema.cryptoDeposit.createdAt} >= now() - interval '24 hours'`,
+        // Orders that keep failing to reconcile are not retried forever; the
+        // recorded error lets an operator pick them up.
+        lt(schema.cryptoDeposit.checkAttempts, MAX_RECONCILE_ATTEMPTS),
       ),
     })
     let processed = 0
     for (const row of rows) {
-      if (!row.address || row.providerId !== providerId) {
+      // Each order is polled through the provider that created it. The previous
+      // code compared against a single hard-coded provider id and skipped
+      // everything else, so a second crypto provider's orders never reconciled.
+      const adapter = await findProviderById(
+        this.db,
+        this.providers,
+        row.providerId,
+      )
+      if (!adapter || !row.address || !adapter.isConfigured()) {
         continue
       }
       try {
-        const event = await this.adapter.queryDeposit({
+        const event = await adapter.queryDeposit({
           address: row.address,
           createdAt: row.createdAt,
           currency: row.currencyCode,
@@ -408,26 +442,12 @@ export class CryptoDepositService {
     return processed
   }
 
-  private async providerId() {
-    const provider = await this.db.query.paymentProvider.findFirst({
-      columns: { id: true },
-      where: eq(schema.paymentProvider.code, this.adapter.providerCode),
-    })
-    if (!provider) {
-      throw httpErrors.notFound('Payment provider not found')
-    }
-    return provider.id
-  }
-
-  private async findDepositForEvent(
-    providerId: string,
-    event: KuCoinDepositEvent,
-  ) {
-    if (event.requestId) {
+  private async findDepositForEvent(providerId: string, event: DepositEvent) {
+    if (event.merchantOrderNo) {
       const order = await this.db.query.cryptoDeposit.findFirst({
         where: and(
           eq(schema.cryptoDeposit.providerId, providerId),
-          eq(schema.cryptoDeposit.requestId, event.requestId),
+          eq(schema.cryptoDeposit.requestId, event.merchantOrderNo),
         ),
       })
       if (order) {
@@ -445,36 +465,45 @@ export class CryptoDepositService {
         return order
       }
     }
-    if (event.address) {
-      return this.db.query.cryptoDeposit.findFirst({
+    if (event.destination) {
+      // Deposit addresses are reused across orders, so matching only on the
+      // address can credit the wrong order. Accept the match only when exactly
+      // one order is still open on that address; otherwise the operator must
+      // reconcile manually.
+      const matches = await this.db.query.cryptoDeposit.findMany({
+        limit: 2,
         where: and(
           eq(schema.cryptoDeposit.providerId, providerId),
-          eq(schema.cryptoDeposit.address, event.address),
+          eq(schema.cryptoDeposit.address, event.destination),
+          inArray(schema.cryptoDeposit.status, [...ACTIVE_DEPOSIT_STATUSES]),
         ),
       })
+      if (matches.length === 1) {
+        return matches[0] ?? null
+      }
+      if (matches.length > 1) {
+        throw conflict(
+          'Multiple open deposits share this address; reconciliation is ambiguous',
+        )
+      }
     }
     return null
   }
 
-  async handleDepositEvent(providerId: string, event: KuCoinDepositEvent) {
+  async handleDepositEvent(providerId: string, event: DepositEvent) {
     const order = await this.findDepositForEvent(providerId, event)
     if (!order) {
-      throw httpErrors.notFound('Deposit order not found')
+      throw notFound('Deposit order not found')
     }
     assertDepositEventMatches(order, event)
 
-    const active = await findCurrency(this.db, order.currencyCode)
-    const amount = event.amount
-      ? parseAmount(event.amount, active.decimals)
-      : 0n
+    const amount = event.amount ?? 0n
     if (event.status !== 'succeeded') {
       await this.recordProgressEvent(order, event, amount)
       return
     }
-    if (!event.providerTxId || amount <= 0n || !event.address) {
-      throw httpErrors.badRequest(
-        'Completed deposit callback is missing transaction data',
-      )
+    if (!event.providerTxId || amount <= 0n || !event.destination) {
+      throw badRequest('Completed deposit callback is missing transaction data')
     }
     const existingByTx = await this.db.query.cryptoDeposit.findFirst({
       where: and(
@@ -483,7 +512,7 @@ export class CryptoDepositService {
       ),
     })
     if (existingByTx && existingByTx.id !== order.id) {
-      throw httpErrors.conflict('Provider deposit transaction was already used')
+      throw conflict('Provider deposit transaction was already used')
     }
 
     const settlement = await this.settleDeposit(
@@ -504,28 +533,40 @@ export class CryptoDepositService {
 
   private async recordProgressEvent(
     order: CryptoDepositRow,
-    event: KuCoinDepositEvent,
+    event: DepositEvent,
     amount: bigint,
   ) {
+    const next = event.status === 'failed' ? 'failed' : 'processing'
+    // A late `processing` callback must not move a settled or expired order
+    // backwards; the WHERE clause repeats the state machine guard.
+    const sources = transitionSources('cryptoDeposit', next)
+    if (sources.length === 0) {
+      return
+    }
     await this.db
       .update(schema.cryptoDeposit)
       .set({
         actualAmount: amount > 0n ? amount : order.actualAmount,
-        address: event.address ?? order.address,
+        address: event.destination ?? order.address,
         failureReason:
           event.status === 'failed'
-            ? (event.failureReason ?? 'KuCoin Pay deposit failed').slice(0, 500)
+            ? (event.failureReason ?? 'Crypto deposit failed').slice(0, 500)
             : null,
         providerOrderId: event.providerOrderId ?? order.providerOrderId,
-        status: event.status === 'failed' ? 'failed' : 'processing',
+        status: next,
       })
-      .where(eq(schema.cryptoDeposit.id, order.id))
+      .where(
+        and(
+          eq(schema.cryptoDeposit.id, order.id),
+          inArray(schema.cryptoDeposit.status, sources),
+        ),
+      )
   }
 
   private settleDeposit(
     providerId: string,
     order: CryptoDepositRow,
-    event: KuCoinDepositEvent,
+    event: DepositEvent,
     amount: bigint,
   ) {
     return this.db.transaction(async (tx) => {
@@ -535,12 +576,25 @@ export class CryptoDepositService {
         .where(eq(schema.cryptoDeposit.id, order.id))
         .for('update')
       if (!locked) {
-        throw httpErrors.notFound('Deposit order not found')
+        throw notFound('Deposit order not found')
       }
       if (locked.status === 'succeeded' && locked.ledgerTransactionId) {
         return { mutation: null, userId: locked.userId }
       }
+      if (locked.status === 'failed') {
+        // `failed` is terminal for a deposit: the provider reported an
+        // unrecoverable error, so a later `succeeded` event belongs to a
+        // different order or is a duplicate of an already-settled transfer.
+        return { mutation: null, userId: locked.userId }
+      }
+      await assertDepositWithinDailyLimitInTransaction(
+        tx,
+        locked.userId,
+        locked.currencyCode,
+        amount,
+      )
       const wallet = await ensureWallet(tx, locked.userId, locked.currencyCode)
+      const platformFee = ceilBps(amount, locked.platformFeeRateBps ?? 0)
       const mutation = await creditInTransaction(tx, {
         amount,
         idempotencyKey: `crypto-deposit:${providerId}:${event.providerTxId}`,
@@ -550,12 +604,24 @@ export class CryptoDepositService {
         },
         walletId: wallet.id,
       })
-      const platformFee = ceilBps(amount, locked.platformFeeRateBps ?? 0)
+      if (platformFee > 0n) {
+        // The fee is actually charged, not merely recorded. Crediting the gross
+        // amount first keeps the ledger a complete account of the flow.
+        await debitInTransaction(tx, {
+          amount: platformFee,
+          idempotencyKey: `crypto-deposit:${providerId}:${event.providerTxId}:fee`,
+          reference: {
+            referenceId: locked.id,
+            referenceType: WALLET_REFERENCES.depositFee,
+          },
+          walletId: wallet.id,
+        })
+      }
       await tx
         .update(schema.cryptoDeposit)
         .set({
           actualAmount: amount,
-          address: event.address,
+          address: event.destination ?? locked.address,
           failureReason: null,
           ledgerTransactionId: mutation.transactionId,
           platformFee,

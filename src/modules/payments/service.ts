@@ -1,8 +1,8 @@
-import { httpErrors } from '@fastify/sensible'
 import { and, asc, eq } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
+import { serviceUnavailable } from '@/lib/domain-errors'
 
 import type { PaymentDirection } from './util'
 import { paymentRouteAvailable } from './util'
@@ -60,7 +60,7 @@ export async function requireEnabledCryptoRoute(
 ) {
   const selection = await findEnabledCryptoRoute(db, currencyCode, direction)
   if (!selection) {
-    throw httpErrors.serviceUnavailable(
+    throw serviceUnavailable(
       `No enabled crypto ${direction} route for ${currencyCode}`,
     )
   }
@@ -77,7 +77,7 @@ export async function requireEnabledCryptoRoute(
       routeWithdrawalEnabled: selection.route.withdrawalEnabled,
     })
   ) {
-    throw httpErrors.serviceUnavailable(
+    throw serviceUnavailable(
       `Crypto ${direction} route is currently unavailable`,
     )
   }
@@ -137,7 +137,7 @@ export async function requireEnabledFiatRoute(
   const rows = await findEnabledFiatRoutes(db, currencyCode, direction)
   const selection = rows.find((row) => row.route.code === routeCode)
   if (!selection) {
-    throw httpErrors.serviceUnavailable(
+    throw serviceUnavailable(
       `No enabled fiat ${direction} route for ${routeCode}`,
     )
   }

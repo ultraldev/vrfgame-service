@@ -14,9 +14,7 @@ export const CreateDepositInput = z.object({
   currency: z.string().trim().min(1).max(16).default('USDT'),
 })
 
-export const CreateDepositHeaders = z.object({
-  'idempotency-key': z.string().trim().min(1).max(128),
-})
+export { IdempotencyHeaders as CreateDepositHeaders } from '@/lib/schemas'
 
 export const DepositHistoryQuery = z.object({
   cursor: z.string().trim().min(1).max(512).optional(),
@@ -104,9 +102,7 @@ export const WithdrawalRequestInput = WithdrawalFeeQuery.extend({
   address: z.string().trim().min(1).max(128),
 })
 
-export const WithdrawalHeaders = z.object({
-  'idempotency-key': z.string().trim().min(1).max(128),
-})
+export { IdempotencyHeaders as WithdrawalHeaders } from '@/lib/schemas'
 
 export const WithdrawalHistoryQuery = z.object({
   cursor: z.string().trim().min(1).max(512).optional(),

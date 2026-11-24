@@ -2,24 +2,15 @@ import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
-import { Failure } from '@/lib/schemas'
+import { authenticatedFailures } from '@/lib/schemas'
 
 import { Board, Position, Query, RewardList, RewardQuery } from './schema'
 import { mine, ranking, rewards } from './service'
 
-const PREFIX = `${API_PREFIX}/ranking`
-const failures = {
-  400: Failure,
-  401: Failure,
-  500: Failure,
-  503: Failure,
-}
+const PREFIX = `${API_PREFIX}/rankings`
+const failures = authenticatedFailures
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
@@ -46,7 +37,7 @@ function routes(
       querystring: Query,
       response: { 200: Position, ...failures },
     },
-    url: `${PREFIX}/me`,
+    url: `${PREFIX}/position`,
   })
   app.route({
     handler: (request) => {
@@ -56,13 +47,12 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listMyRankingRewards',
+      operationId: 'getMyRankingRewards',
       querystring: RewardQuery,
       response: { 200: RewardList, ...failures },
     },
     url: `${PREFIX}/rewards`,
   })
-  done()
 }
 
 export default routes

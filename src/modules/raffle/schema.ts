@@ -22,9 +22,7 @@ export const RaffleEntryInput = z.object({
   shares: z.number().int().min(1).max(100_000),
 })
 
-export const RaffleEntryHeaders = z.object({
-  'idempotency-key': z.string().trim().min(1).max(128),
-})
+export { IdempotencyHeaders as RaffleEntryHeaders } from '@/lib/schemas'
 
 export const RaffleHistoryQuery = z.object({
   cursor: z.string().trim().min(1).max(512).optional(),
@@ -34,15 +32,12 @@ export const RaffleHistoryQuery = z.object({
 export type RaffleHistoryFilters = z.infer<typeof RaffleHistoryQuery>
 
 export const RaffleRound = z.object({
-  botShares: z.number().int(),
   capacity: z.number().int(),
   currency: z.string(),
   decimals: z.number().int(),
   earlyWindowSec: z.number().int(),
   endsAt: z.iso.datetime(),
-  giftRemaining: z.number().int(),
   id: z.string(),
-  myGiftShares: z.number().int(),
   myOutcome: z.enum(['none', 'open', 'won', 'lost', 'voided']),
   myShares: z.number().int(),
   payoutAmount: z.string(),
@@ -51,7 +46,6 @@ export const RaffleRound = z.object({
   serverSeedHash: z.string(),
   sharePrice: z.string(),
   sold: z.number().int(),
-  soldGift: z.number().int(),
   startsAt: z.iso.datetime(),
   status: z.string(),
   tauBps: z.number().int(),

@@ -1,18 +1,19 @@
-import { httpErrors } from '@fastify/sensible'
 import { and, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm'
 import type Redis from 'ioredis'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import { currency as findCurrency } from '@/lib/currency'
+import { badRequest, conflict, forbidden, notFound } from '@/lib/domain-errors'
 import { formatAmount, parseAmount } from '@/lib/money'
-import { creditPromotionGrantInTransaction } from '@/modules/promotion/service'
+import { creditPromotionGrantInTransaction } from '@/modules/promotion/grant'
 import {
   computeBpsAmount,
   isWithinPromotionWindow,
   NEW_USER_CASHBACK_BPS,
   NEW_USER_CASHBACK_WINDOW_MS,
 } from '@/modules/promotion/util'
+import { BONUS_HOLD_RISK_TYPES } from '@/modules/risk/util'
 import { getWageringSummary } from '@/modules/risk/wagering'
 import type { QueryDatabase } from '@/modules/risk/wagering'
 import { ensureWallet, publishWalletBalance } from '@/modules/wallet/service'
@@ -29,8 +30,6 @@ import type { WageringBonusTier } from './util'
 
 const WAGERING_BONUS_GRANT_TYPE = 'wagering_bonus'
 const NEW_USER_CASHBACK_GRANT_TYPE = 'new_user_cashback'
-const BONUS_HOLD_TYPES = ['multi_account', 'collusion', 'bonus_abuse'] as const
-
 async function loadUser(db: Db, userId: string) {
   return (
     (await db.query.user.findFirst({
@@ -57,12 +56,10 @@ function loadWageringGrant(
 async function assertEligible(db: Db, userId: string) {
   const user = await loadUser(db, userId)
   if (!user) {
-    throw httpErrors.notFound('User not found')
+    throw notFound('User not found')
   }
   if (user.banned || user.fundMode !== 'real') {
-    throw httpErrors.forbidden(
-      'Bonus claims are not available for this account',
-    )
+    throw forbidden('Bonus claims are not available for this account')
   }
 
   const now = new Date()
@@ -78,7 +75,7 @@ async function assertEligible(db: Db, userId: string) {
     ),
   })
   if (exclusion) {
-    throw httpErrors.forbidden(
+    throw forbidden(
       'Bonus claims are unavailable while an account restriction is active',
     )
   }
@@ -87,11 +84,11 @@ async function assertEligible(db: Db, userId: string) {
     where: and(
       eq(schema.riskEvent.userId, userId),
       eq(schema.riskEvent.status, 'open'),
-      inArray(schema.riskEvent.type, [...BONUS_HOLD_TYPES]),
+      inArray(schema.riskEvent.type, [...BONUS_HOLD_RISK_TYPES]),
     ),
   })
   if (risk) {
-    throw httpErrors.forbidden('Bonus claims are on hold pending a risk review')
+    throw forbidden('Bonus claims are on hold pending a risk review')
   }
 
   const deposit = await db
@@ -110,7 +107,7 @@ async function assertEligible(db: Db, userId: string) {
     )
     .limit(1)
   if (deposit.length === 0) {
-    throw httpErrors.forbidden('A USD or USDT deposit is required')
+    throw forbidden('A USD or USDT deposit is required')
   }
   return user
 }
@@ -170,7 +167,7 @@ export async function getWageringLadder(
 ) {
   const currency = canonicalWageringBonusCurrency(requestedCurrency)
   if (!currency) {
-    throw httpErrors.badRequest('Unsupported wagering bonus currency')
+    throw badRequest('Unsupported wagering bonus currency')
   }
   const active = await findCurrency(db, currency)
   if (!userId) {
@@ -203,7 +200,7 @@ export async function getWageringLadder(
 
   const user = await loadUser(db, userId)
   if (!user) {
-    throw httpErrors.notFound('User not found')
+    throw notFound('User not found')
   }
   const wagered = await loadWagered(db, userId, active.decimals)
   const claimed = await loadClaimedTiers(db, userId)
@@ -243,16 +240,16 @@ export async function claimWageringBonus(
 ) {
   const currency = canonicalWageringBonusCurrency(requestedCurrency)
   if (!currency) {
-    throw httpErrors.badRequest('Unsupported wagering bonus currency')
+    throw badRequest('Unsupported wagering bonus currency')
   }
   const active = await findCurrency(db, currency)
   const tier = findWageringBonusTier(tierNumber)
   if (!tier) {
-    throw httpErrors.badRequest(`Unknown wagering bonus tier ${tierNumber}`)
+    throw badRequest(`Unknown wagering bonus tier ${tierNumber}`)
   }
   const user = await assertEligible(db, userId)
   if ((await loadWagered(db, userId, active.decimals)) < tier.requiredWagered) {
-    throw httpErrors.badRequest(
+    throw badRequest(
       'Wagering requirement for this bonus tier has not been met yet',
     )
   }
@@ -265,13 +262,13 @@ export async function claimWageringBonus(
       return {
         alreadyClaimed: true,
         amount: existing.amount,
-        cashbackAmount: null as bigint | null,
+        cashbackAmount: null,
       }
     }
 
     const wagered = await loadWagered(tx, userId, active.decimals)
     if (wagered < tier.requiredWagered) {
-      throw httpErrors.badRequest(
+      throw badRequest(
         'Wagering requirement for this bonus tier has not been met yet',
       )
     }
@@ -293,7 +290,7 @@ export async function claimWageringBonus(
     if (!base) {
       const replay = await loadWageringGrant(tx, userId, tier.tier)
       if (!replay) {
-        throw httpErrors.conflict('Wagering bonus claim conflicted')
+        throw conflict('Wagering bonus claim conflicted')
       }
       return {
         alreadyClaimed: true,

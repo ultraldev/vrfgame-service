@@ -51,9 +51,7 @@ export const FiatRecipient = z.object({
   state: z.string().trim().min(1).max(8),
 })
 
-export const FiatHeaders = z.object({
-  'idempotency-key': z.string().trim().min(1).max(128),
-})
+export { IdempotencyHeaders as FiatHeaders } from '@/lib/schemas'
 
 export const FiatDepositInput = z.object({
   amount: z

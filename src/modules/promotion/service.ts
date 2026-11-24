@@ -1,18 +1,14 @@
-import { randomUUID } from 'node:crypto'
-
-import { httpErrors } from '@fastify/sensible'
 import { and, asc, desc, eq, gte, lt } from 'drizzle-orm'
 import type Redis from 'ioredis'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
+import { badRequest, conflict, forbidden, notFound } from '@/lib/domain-errors'
 import { formatAmount } from '@/lib/money'
-import { creditInTransaction } from '@/modules/wallet/ledger'
-import type { WalletTransaction } from '@/modules/wallet/ledger'
 import { publishWalletBalance } from '@/modules/wallet/service'
 import { WALLET_REFERENCES } from '@/modules/wallet/util'
-import type { WalletReferenceType } from '@/modules/wallet/util'
 
+import { creditPromotionGrantInTransaction } from './grant'
 import {
   ClaimDepositBonus,
   NewUserCashback,
@@ -79,7 +75,7 @@ function isPromotionEligible(user: Pick<UserRow, 'banned' | 'fundMode'>) {
 
 function assertEligible(user: UserRow) {
   if (!isPromotionEligible(user)) {
-    throw httpErrors.forbidden('Promotion is not available for this account')
+    throw forbidden('Promotion is not available for this account')
   }
 }
 
@@ -200,65 +196,6 @@ async function findDepositCandidate(db: Db, user: UserRow) {
   return null
 }
 
-export async function creditPromotionGrantInTransaction(
-  tx: WalletTransaction,
-  input: {
-    amount: bigint
-    currencyCode: string
-    grantType: string
-    grantedAt: Date
-    idempotencyKey: string
-    metadata?: Record<string, unknown>
-    referenceId: string
-    referenceType: WalletReferenceType
-    userId: string
-    walletId: string
-  },
-) {
-  const [grant] = await tx
-    .insert(schema.promotionGrant)
-    .values({
-      amount: input.amount,
-      currencyCode: input.currencyCode,
-      grantType: input.grantType,
-      grantedAt: input.grantedAt,
-      id: randomUUID(),
-      metadata: input.metadata,
-      referenceId: input.referenceId,
-      userId: input.userId,
-    })
-    .onConflictDoNothing({
-      target: [
-        schema.promotionGrant.userId,
-        schema.promotionGrant.grantType,
-        schema.promotionGrant.referenceId,
-      ],
-    })
-    .returning()
-  if (!grant) {
-    return null
-  }
-
-  const mutation = await creditInTransaction(tx, {
-    amount: input.amount,
-    idempotencyKey: input.idempotencyKey,
-    reference: {
-      referenceId: input.referenceId,
-      referenceType: input.referenceType,
-    },
-    walletId: input.walletId,
-  })
-  await tx
-    .update(schema.promotionGrant)
-    .set({ walletTransactionId: mutation.transactionId })
-    .where(eq(schema.promotionGrant.id, grant.id))
-  return {
-    amount: grant.amount,
-    grantedAt: grant.grantedAt,
-    transactionId: mutation.transactionId,
-  }
-}
-
 async function grantDepositBonus(
   db: Db,
   redis: Pick<Redis, 'publish'>,
@@ -290,19 +227,6 @@ async function grantDepositBonus(
   return result
 }
 
-async function syncUserDepositBonus(
-  db: Db,
-  redis: Pick<Redis, 'publish'>,
-  user: UserRow,
-) {
-  const existing = await loadGrant(db, user.id)
-  if (existing) {
-    return existing
-  }
-  const candidate = await findDepositCandidate(db, user)
-  return candidate ? grantDepositBonus(db, redis, candidate) : null
-}
-
 async function syncUserDepositBonusById(
   db: Db,
   redis: Pick<Redis, 'publish'>,
@@ -321,11 +245,7 @@ async function syncUserDepositBonusById(
     : false
 }
 
-export async function getNewUserDepositBonus(
-  db: Db,
-  redis: Pick<Redis, 'publish'>,
-  userId?: string,
-) {
+export async function getNewUserDepositBonus(db: Db, userId?: string) {
   if (!userId) {
     return NewUserDepositBonus.parse({
       claimedAt: null,
@@ -340,7 +260,7 @@ export async function getNewUserDepositBonus(
 
   const user = await loadUser(db, userId)
   if (!user) {
-    throw httpErrors.notFound('User not found')
+    throw notFound('User not found')
   }
   if (!isPromotionEligible(user)) {
     return NewUserDepositBonus.parse({
@@ -354,7 +274,8 @@ export async function getNewUserDepositBonus(
     })
   }
 
-  await syncUserDepositBonus(db, redis, user)
+  // Reading a promotion must not move money. Grants are created by the explicit
+  // claim endpoint or by the deposit-sync runtime; this endpoint only reports.
   const grant = await loadGrant(db, userId)
   const candidate = grant ? null : await findDepositCandidate(db, user)
   const endsAt = addPromotionWindow(user.createdAt, NEW_USER_DEPOSIT_WINDOW_MS)
@@ -399,7 +320,7 @@ export async function getNewUserCashback(db: Db, userId?: string) {
 
   const user = await loadUser(db, userId)
   if (!user) {
-    throw httpErrors.notFound('User not found')
+    throw notFound('User not found')
   }
   const endsAt = addPromotionWindow(user.createdAt, NEW_USER_CASHBACK_WINDOW_MS)
   const rewards = await loadPromotionRewards(
@@ -434,7 +355,7 @@ export async function getNewUserLeaderboardBonus(db: Db, userId?: string) {
 
   const user = await loadUser(db, userId)
   if (!user) {
-    throw httpErrors.notFound('User not found')
+    throw notFound('User not found')
   }
   const endsAt = addPromotionWindow(user.createdAt, NEW_USER_CASHBACK_WINDOW_MS)
   const rewards = await loadPromotionRewards(
@@ -463,7 +384,7 @@ export async function claimNewUserDepositBonus(
 ) {
   const user = await loadUser(db, userId)
   if (!user) {
-    throw httpErrors.notFound('User not found')
+    throw notFound('User not found')
   }
   assertEligible(user)
 
@@ -483,7 +404,7 @@ export async function claimNewUserDepositBonus(
       user.createdAt,
       NEW_USER_DEPOSIT_WINDOW_MS,
     )
-    throw httpErrors.badRequest(
+    throw badRequest(
       new Date() >= endsAt
         ? 'The new-user deposit bonus window has ended'
         : 'No qualifying new-user deposit found',
@@ -494,7 +415,7 @@ export async function claimNewUserDepositBonus(
   if (!grant) {
     const replay = await loadGrant(db, userId)
     if (!replay) {
-      throw httpErrors.conflict('Deposit bonus claim conflicted')
+      throw conflict('Deposit bonus claim conflicted')
     }
     return ClaimDepositBonus.parse({
       alreadyClaimed: true,

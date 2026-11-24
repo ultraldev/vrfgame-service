@@ -3,6 +3,7 @@ import { and, asc, desc, eq, gt, or, sql } from 'drizzle-orm'
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import { currency } from '@/lib/currency'
+import { badRequest } from '@/lib/domain-errors'
 import { formatAmount } from '@/lib/money'
 
 import { RewardList } from './schema'
@@ -20,10 +21,7 @@ import type { RankingPeriod, RankingPeriodConfig } from './util'
 function config(period: RankingPeriod) {
   const value = getRankingConfig(period)
   if (!value) {
-    throw Object.assign(
-      new Error(`Ranking period '${period}' is not configured`),
-      { statusCode: 400 },
-    )
+    throw badRequest(`Ranking period '${period}' is not configured`)
   }
   return value
 }

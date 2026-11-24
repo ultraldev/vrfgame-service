@@ -1,23 +1,31 @@
 import { randomUUID } from 'node:crypto'
 
-import { httpErrors } from '@fastify/sensible'
 import { and, asc, eq, inArray, isNull, lt } from 'drizzle-orm'
 import type Redis from 'ioredis'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
 import { currency as findCurrency } from '@/lib/currency'
+import {
+  badRequest,
+  conflict,
+  notFound,
+  serviceUnavailable,
+} from '@/lib/domain-errors'
 import { errorMessage } from '@/lib/errors'
-import { formatAmount, parseAmount } from '@/lib/money'
+import { ceilBps, formatAmount, parseAmount } from '@/lib/money'
+import { assertDepositWithinDailyLimitInTransaction } from '@/modules/risk/service'
 import { creditInTransaction } from '@/modules/wallet/ledger'
 import { ensureWallet, publishWalletBalance } from '@/modules/wallet/service'
 import { WALLET_REFERENCES } from '@/modules/wallet/util'
 
-import type { ZeffraAdapter } from '../providers/zeffra/adapter'
-import { ZeffraRequestError } from '../providers/zeffra/error'
-import type { ZeffraEvent } from '../providers/zeffra/types'
+import type { DepositEvent } from '../port'
+import { failureClassOf } from '../port'
+import { findProviderById } from '../registry'
+import type { FiatProviders } from '../registry'
 import { requireEnabledFiatRoute } from '../service'
-import { hashPaymentRequest, ceilBps } from '../util'
+import { transitionSources } from '../state'
+import { hashPaymentRequest } from '../util'
 import { findFiatRouteCode, listFiatOrders } from './order'
 import type { FiatOrderRow } from './order'
 import { FiatDeposit } from './schema'
@@ -28,8 +36,8 @@ const EXPIRE_AFTER_MS = 24 * 60 * 60 * 1000
 const RECONCILE_AFTER_MS = 5 * 60 * 1000
 
 interface FiatDepositServiceOptions {
-  adapter: ZeffraAdapter
   db: Db
+  providers: FiatProviders
   redis: Pick<Redis, 'publish'>
 }
 
@@ -83,12 +91,12 @@ async function depositResponse(
 }
 
 export class FiatDepositService {
-  private readonly adapter: ZeffraAdapter
+  private readonly providers: FiatProviders
   private readonly db: Db
   private readonly redis: Pick<Redis, 'publish'>
 
   constructor(options: FiatDepositServiceOptions) {
-    this.adapter = options.adapter
+    this.providers = options.providers
     this.db = options.db
     this.redis = options.redis
   }
@@ -128,7 +136,7 @@ export class FiatDepositService {
     let orderId: string
     if (existing) {
       if (existing.requestHash !== requestHash) {
-        throw httpErrors.conflict(
+        throw conflict(
           'Idempotency key was already used with different parameters',
         )
       }
@@ -161,7 +169,7 @@ export class FiatDepositService {
           where: eq(schema.fiatOrder.id, existing.id),
         })
         if (!current) {
-          throw httpErrors.notFound('Fiat deposit not found')
+          throw notFound('Fiat deposit not found')
         }
         return depositResponse(this.db, current)
       }
@@ -198,7 +206,7 @@ export class FiatDepositService {
           ),
         })
         if (!replay || replay.requestHash !== requestHash) {
-          throw httpErrors.conflict(
+          throw conflict(
             'Idempotency key was already used with different parameters',
           )
         }
@@ -210,11 +218,12 @@ export class FiatDepositService {
       where: eq(schema.user.id, userId),
     })
     if (!user) {
-      throw httpErrors.notFound('User not found')
+      throw notFound('User not found')
     }
 
+    const adapter = this.providers.require(provider.code)
     try {
-      const result = await this.adapter.createDeposit({
+      const result = await adapter.createDeposit({
         amount,
         billing: resolveFiatBilling(user, input.billing),
         currency: currency.code,
@@ -227,21 +236,34 @@ export class FiatDepositService {
       const [updated] = await this.db
         .update(schema.fiatOrder)
         .set({
-          authUrl: result.authUrl ?? null,
+          authUrl: result.redirectUrl,
           failureReason: null,
-          needAuth: result.needAuth,
-          providerOrderNo: result.providerOrderNo,
+          needAuth: result.providerPayload.needAuth === true,
+          providerOrderNo: result.providerOrderId,
           retryable: false,
           status: 'pending',
         })
-        .where(eq(schema.fiatOrder.id, orderId))
+        .where(
+          and(
+            eq(schema.fiatOrder.id, orderId),
+            eq(schema.fiatOrder.status, 'creating'),
+          ),
+        )
         .returning()
       if (!updated) {
-        throw new Error('Failed to update fiat deposit')
+        // A concurrent writer already moved the order on (typically an early
+        // webhook). Return the current row instead of failing the request.
+        const current = await this.db.query.fiatOrder.findFirst({
+          where: eq(schema.fiatOrder.id, orderId),
+        })
+        if (!current) {
+          throw new Error('Failed to load fiat deposit')
+        }
+        return depositResponse(this.db, current)
       }
       return depositResponse(this.db, updated)
     } catch (error) {
-      const retryable = error instanceof ZeffraRequestError && error.retryable
+      const retryable = failureClassOf(error) === 'retry_later'
       await this.db
         .update(schema.fiatOrder)
         .set({
@@ -249,7 +271,12 @@ export class FiatDepositService {
           retryable,
           status: retryable ? 'failed' : 'submit_unconfirmed',
         })
-        .where(eq(schema.fiatOrder.id, orderId))
+        .where(
+          and(
+            eq(schema.fiatOrder.id, orderId),
+            eq(schema.fiatOrder.status, 'creating'),
+          ),
+        )
       throw error
     }
   }
@@ -263,7 +290,7 @@ export class FiatDepositService {
       ),
     })
     if (!row) {
-      throw httpErrors.notFound('Fiat deposit not found')
+      throw notFound('Fiat deposit not found')
     }
     return depositResponse(this.db, row)
   }
@@ -274,7 +301,7 @@ export class FiatDepositService {
     )
   }
 
-  async handleDepositEvent(providerId: string, event: ZeffraEvent) {
+  async handleDepositEvent(providerId: string, event: DepositEvent) {
     const order = await this.db.query.fiatOrder.findFirst({
       where: and(
         eq(schema.fiatOrder.providerId, providerId),
@@ -283,36 +310,39 @@ export class FiatDepositService {
       ),
     })
     if (!order) {
-      throw httpErrors.notFound('Fiat deposit not found')
+      throw notFound('Fiat deposit not found')
     }
     if (event.currency && event.currency !== order.currencyCode) {
-      throw httpErrors.badRequest('Fiat deposit callback currency mismatch')
+      throw badRequest('Fiat deposit callback currency mismatch')
     }
-    if (BigInt(event.amount) !== order.amount) {
-      throw httpErrors.badRequest('Fiat deposit callback amount mismatch')
+    if (event.amount !== undefined && event.amount !== order.amount) {
+      throw badRequest('Fiat deposit callback amount mismatch')
     }
     if (event.status === 'succeeded') {
       await this.settleDeposit(order, event)
       return
     }
     if (event.status === 'failed') {
+      const sources = transitionSources('fiatOrder', 'failed')
       await this.db
         .update(schema.fiatOrder)
         .set({
-          failureReason: event.failReason ?? 'Zeffra deposit failed',
-          providerOrderNo: event.providerOrderNo,
+          failureReason: event.failureReason ?? 'Fiat deposit failed',
+          providerOrderNo: event.providerOrderId ?? order.providerOrderNo,
           providerPayload: event.providerPayload,
           retryable: false,
           status: 'failed',
         })
-        .where(eq(schema.fiatOrder.id, order.id))
+        .where(
+          and(
+            eq(schema.fiatOrder.id, order.id),
+            inArray(schema.fiatOrder.status, sources),
+          ),
+        )
     }
   }
 
   async reconcileDeposits() {
-    if (!this.adapter.isConfigured()) {
-      return 0
-    }
     const cutoff = new Date(Date.now() - RECONCILE_AFTER_MS)
     const rows = await this.db.query.fiatOrder.findMany({
       limit: 50,
@@ -330,26 +360,59 @@ export class FiatDepositService {
     })
     let processed = 0
     for (const row of rows) {
+      const adapter = await findProviderById(
+        this.db,
+        this.providers,
+        row.providerId,
+      )
+      if (!adapter || !adapter.isConfigured()) {
+        continue
+      }
       try {
-        const result = await this.adapter.queryDeposit(row.merchantOrderNo)
+        const result = await adapter.queryDeposit(row.merchantOrderNo)
         if (!result.found) {
+          if (result.reason === 'retryable_error') {
+            await this.db
+              .update(schema.fiatOrder)
+              .set({
+                failureReason: (
+                  result.failureReason ?? 'Fiat deposit query failed'
+                ).slice(0, 500),
+              })
+              .where(eq(schema.fiatOrder.id, row.id))
+            continue
+          }
+          const age = Date.now() - row.createdAt.getTime()
           if (row.status === 'creating') {
             await this.db
               .update(schema.fiatOrder)
               .set({
-                failureReason: 'Zeffra order was not found after submission',
+                failureReason: 'Provider order was not found after submission',
                 retryable: true,
                 status: 'failed',
               })
-              .where(eq(schema.fiatOrder.id, row.id))
-          } else if (
-            row.status === 'pending' &&
-            Date.now() - row.createdAt.getTime() >= EXPIRE_AFTER_MS
-          ) {
+              .where(
+                and(
+                  eq(schema.fiatOrder.id, row.id),
+                  eq(schema.fiatOrder.status, 'creating'),
+                ),
+              )
+          } else if (age >= EXPIRE_AFTER_MS) {
+            // `pending` and `submit_unconfirmed` rows used to be retried
+            // forever when the provider never knew the order at all.
             await this.db
               .update(schema.fiatOrder)
-              .set({ retryable: false, status: 'expired' })
-              .where(eq(schema.fiatOrder.id, row.id))
+              .set({
+                failureReason: 'Provider never confirmed this deposit order',
+                retryable: false,
+                status: 'expired',
+              })
+              .where(
+                and(
+                  eq(schema.fiatOrder.id, row.id),
+                  eq(schema.fiatOrder.status, row.status),
+                ),
+              )
           }
           continue
         }
@@ -357,17 +420,31 @@ export class FiatDepositService {
           await this.db
             .update(schema.fiatOrder)
             .set({
-              providerOrderNo: result.providerOrderNo ?? row.providerOrderNo,
+              providerOrderNo: result.providerOrderId ?? row.providerOrderNo,
               providerPayload: result.providerPayload,
               retryable: false,
               status: 'pending',
             })
-            .where(eq(schema.fiatOrder.id, row.id))
+            .where(
+              and(
+                eq(schema.fiatOrder.id, row.id),
+                inArray(schema.fiatOrder.status, [
+                  'creating',
+                  'pending',
+                  'submit_unconfirmed',
+                ]),
+              ),
+            )
           if (Date.now() - row.createdAt.getTime() >= EXPIRE_AFTER_MS) {
             await this.db
               .update(schema.fiatOrder)
               .set({ status: 'expired' })
-              .where(eq(schema.fiatOrder.id, row.id))
+              .where(
+                and(
+                  eq(schema.fiatOrder.id, row.id),
+                  eq(schema.fiatOrder.status, 'pending'),
+                ),
+              )
           }
           continue
         }
@@ -376,12 +453,20 @@ export class FiatDepositService {
           : this.db
               .update(schema.fiatOrder)
               .set({
-                failureReason: result.failReason ?? 'Zeffra deposit failed',
+                failureReason: result.failureReason ?? 'Fiat deposit failed',
                 providerPayload: result.providerPayload,
                 retryable: false,
                 status: 'failed',
               })
-              .where(eq(schema.fiatOrder.id, row.id)))
+              .where(
+                and(
+                  eq(schema.fiatOrder.id, row.id),
+                  inArray(
+                    schema.fiatOrder.status,
+                    transitionSources('fiatOrder', 'failed'),
+                  ),
+                ),
+              ))
         processed += 1
       } catch (error) {
         await this.db
@@ -400,35 +485,33 @@ export class FiatDepositService {
       input.currency,
       'deposit',
     )
-    if (selection.provider.code !== this.adapter.providerCode) {
-      throw httpErrors.serviceUnavailable('Fiat deposit provider unavailable')
-    }
-    if (!this.adapter.isConfigured()) {
-      throw httpErrors.serviceUnavailable('Zeffra is not configured')
-    }
-    if (selection.currency.decimals !== this.adapter.orderDecimals) {
-      throw httpErrors.serviceUnavailable(
-        'Fiat route currency precision is not supported',
+    const adapter = this.providers.require(selection.provider.code)
+    if (!adapter.isConfigured()) {
+      throw serviceUnavailable(
+        `Payment provider '${selection.provider.code}' is not configured`,
       )
     }
+    if (selection.currency.decimals !== adapter.orderDecimals) {
+      throw serviceUnavailable('Fiat route currency precision is not supported')
+    }
     if (selection.route.billingRequired && !input.billing) {
-      throw httpErrors.badRequest('Billing information is required')
+      throw badRequest('Billing information is required')
     }
     const amount = parseAmount(input.amount, selection.currency.decimals)
     if (amount <= 0n) {
-      throw httpErrors.badRequest('Deposit amount must be positive')
+      throw badRequest('Deposit amount must be positive')
     }
     if (
       selection.route.minDepositAmount !== null &&
       amount < selection.route.minDepositAmount
     ) {
-      throw httpErrors.badRequest('Deposit amount is below the route minimum')
+      throw badRequest('Deposit amount is below the route minimum')
     }
     if (
       selection.route.maxDepositAmount !== null &&
       amount > selection.route.maxDepositAmount
     ) {
-      throw httpErrors.badRequest('Deposit amount exceeds the route maximum')
+      throw badRequest('Deposit amount exceeds the route maximum')
     }
     return {
       amount,
@@ -459,6 +542,17 @@ export class FiatDepositService {
       if (!locked || locked.ledgerTransactionId) {
         return null
       }
+      if (locked.status === 'failed' || locked.status === 'cancelled') {
+        // A terminal local state must not be revived by a late provider event;
+        // funds would be credited against an order the player already lost.
+        return null
+      }
+      await assertDepositWithinDailyLimitInTransaction(
+        tx,
+        locked.userId,
+        locked.currencyCode,
+        locked.amount,
+      )
       const mutation = await creditInTransaction(tx, {
         amount: locked.amount,
         idempotencyKey: `fiat-deposit:${locked.id}`,

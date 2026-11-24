@@ -1,14 +1,9 @@
-import { httpErrors } from '@fastify/sensible'
 import type { ZodTypeProvider } from '@fastify/type-provider-zod'
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
 
-import {
-  captureRawBody,
-  paymentFailures as failures,
-  requestHeaders,
-} from '../http'
+import { paymentFailures as failures } from '../http'
 import {
   CreateDepositHeaders,
   CreateDepositInput,
@@ -31,11 +26,7 @@ import {
 } from './schema'
 
 const PREFIX = `${API_PREFIX}/wallet/crypto`
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   const app = fastify.withTypeProvider<ZodTypeProvider>()
 
   app.route({
@@ -47,7 +38,7 @@ function routes(
       querystring: DepositConfigQuery,
       response: { 200: DepositConfig, ...failures },
     },
-    url: `${PREFIX}/deposit-config`,
+    url: `${PREFIX}/deposits/config`,
   })
 
   app.route({
@@ -83,7 +74,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listCryptoDeposits',
+      operationId: 'getCryptoDeposits',
       querystring: DepositHistoryQuery,
       response: { 200: DepositList, ...failures },
     },
@@ -114,7 +105,7 @@ function routes(
       querystring: WithdrawalConfigQuery,
       response: { 200: WithdrawalConfig, ...failures },
     },
-    url: `${PREFIX}/withdrawal-config`,
+    url: `${PREFIX}/withdrawals/config`,
   })
 
   app.route({
@@ -126,11 +117,11 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'getCryptoWithdrawalFee',
+      operationId: 'getCryptoWithdrawalQuote',
       querystring: WithdrawalFeeQuery,
       response: { 200: WithdrawalFee, ...failures },
     },
-    url: `${PREFIX}/withdrawals/fee`,
+    url: `${PREFIX}/withdrawals/quote`,
   })
 
   app.route({
@@ -167,7 +158,7 @@ function routes(
     method: 'GET',
     preHandler: fastify.auth.required,
     schema: {
-      operationId: 'listCryptoWithdrawals',
+      operationId: 'getCryptoWithdrawals',
       querystring: WithdrawalHistoryQuery,
       response: { 200: WithdrawalList, ...failures },
     },
@@ -193,26 +184,22 @@ function routes(
   })
 
   app.route({
-    handler: async (request, reply) => {
-      const rawBody = request.rawBody
-      if (!rawBody || rawBody.length === 0) {
-        throw httpErrors.badRequest('Missing raw body')
-      }
-      return reply
-        .code(200)
-        .send(
-          await fastify.paymentWebhook.handleCryptoPay(
-            rawBody,
-            requestHeaders(request),
-          ),
-        )
+    handler: (request) => {
+      const { user } = fastify.auth.session(request)
+      return fastify.cryptoWithdrawal.cancel(
+        request.params.withdrawalId,
+        user.id,
+      )
     },
     method: 'POST',
-    preParsing: captureRawBody,
-    schema: { hide: true },
-    url: `${API_PREFIX}/webhooks/kucoin-pay`,
+    preHandler: fastify.auth.required,
+    schema: {
+      operationId: 'cancelCryptoWithdrawal',
+      params: WithdrawalParams,
+      response: { 200: Withdrawal, ...failures },
+    },
+    url: `${PREFIX}/withdrawals/:withdrawalId/cancellations`,
   })
-  done()
 }
 
 export default routes

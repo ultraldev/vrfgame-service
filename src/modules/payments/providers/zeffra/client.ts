@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
 import { formatAmount } from '@/lib/money'
+import { isRecord } from '@/lib/object'
 
 import { ZeffraRequestError } from './error'
 import { signRsaSha256 } from './signature'
@@ -15,11 +16,53 @@ import type {
 } from './types'
 
 const ORDER_DECIMALS = 2
+const MAX_SAFE_ORDER_AMOUNT = BigInt(Number.MAX_SAFE_INTEGER) / 100n
+
+/**
+ * The provider API takes a JSON number with two decimals, so the value must stay
+ * inside JavaScript's safe integer range once scaled by 100. Beyond that,
+ * `Number()` silently rounds and the provider would be asked for a different
+ * amount than the ledger recorded.
+ */
+export function toProviderAmount(amount: bigint) {
+  if (amount > MAX_SAFE_ORDER_AMOUNT) {
+    throw new ZeffraRequestError(
+      'Fiat order amount exceeds the provider safe range',
+      false,
+    )
+  }
+  return Number(formatAmount(amount, ORDER_DECIMALS))
+}
 
 interface ZeffraResponse<T> {
   code: number
   data: T
   message: string
+}
+
+type ZeffraLookup<T> =
+  | { data: T; kind: 'found' }
+  | { message: string; kind: 'retryable_error' }
+  | { kind: 'not_found' }
+
+/**
+ * Validates the response envelope before `data` is used.
+ *
+ * `response.json()` yields `any`, so treating it as `ZeffraResponse<T>` by
+ * assertion would let an error page, a proxy banner, or a changed field name
+ * flow straight into the callers as if it were a valid payload. The envelope is
+ * checked here; `data` remains provider-typed because the concrete shape is
+ * declared per endpoint and validated by the callers that read its fields.
+ */
+function parseEnvelope(value: unknown): ZeffraResponse<unknown> {
+  if (!isRecord(value)) {
+    throw new ZeffraRequestError('Zeffra returned a malformed response', false)
+  }
+  const { code, data, message } = value
+  if (typeof code !== 'number' || typeof message !== 'string') {
+    throw new ZeffraRequestError('Zeffra returned a malformed response', false)
+  }
+  return { code, data, message }
 }
 
 interface ZeffraDepositData {
@@ -78,7 +121,7 @@ export class ZeffraClient {
 
   async createDeposit(input: ZeffraDepositInput): Promise<ZeffraDepositResult> {
     const payload = await this.post<ZeffraDepositData>('/pay', {
-      amount: Number(formatAmount(input.amount, ORDER_DECIMALS)),
+      amount: toProviderAmount(input.amount),
       auth_return_url: input.authReturnUrl,
       billing_info: {
         address1: input.billing.address1 ?? '',
@@ -123,14 +166,22 @@ export class ZeffraClient {
   }
 
   async queryDeposit(merchantOrderNo: string): Promise<ZeffraDepositQuery> {
-    const payload = await this.postOrNull<{
+    const result = await this.lookup<{
       fail_reason?: string
       order_no: string
       status: number
     }>('/query_order', this.queryBody(merchantOrderNo))
-    if (!payload) {
-      return { found: false }
+    if (result.kind === 'not_found') {
+      return { found: false, reason: 'not_found' }
     }
+    if (result.kind === 'retryable_error') {
+      return {
+        failureReason: result.message,
+        found: false,
+        reason: 'retryable_error',
+      }
+    }
+    const payload = result.data
     return {
       failReason: optionalString(payload.fail_reason),
       found: true,
@@ -143,7 +194,7 @@ export class ZeffraClient {
   async createPayout(input: ZeffraPayoutInput): Promise<ZeffraPayoutResult> {
     const body: Record<string, unknown> = {
       address: input.recipient.address,
-      amount: Number(formatAmount(input.amount, ORDER_DECIMALS)),
+      amount: toProviderAmount(input.amount),
       bank_code: input.bankCode,
       city: input.recipient.city,
       country: input.recipient.country,
@@ -178,13 +229,21 @@ export class ZeffraClient {
   }
 
   async queryPayout(merchantOrderNo: string): Promise<ZeffraPayoutQuery> {
-    const payload = await this.postOrNull<ZeffraPayoutData>(
+    const result = await this.lookup<ZeffraPayoutData>(
       '/query_payout',
       this.queryBody(merchantOrderNo),
     )
-    if (!payload) {
-      return { found: false }
+    if (result.kind === 'not_found') {
+      return { found: false, reason: 'not_found' }
     }
+    if (result.kind === 'retryable_error') {
+      return {
+        failureReason: result.message,
+        found: false,
+        reason: 'retryable_error',
+      }
+    }
+    const payload = result.data
     return {
       confirmUrl: optionalString(payload.confirm_url),
       failReason: optionalString(payload.fail_reason),
@@ -219,12 +278,22 @@ export class ZeffraClient {
     return response.payload.data
   }
 
-  private async postOrNull<T>(path: string, body: Record<string, unknown>) {
+  private async lookup<T>(
+    path: string,
+    body: Record<string, unknown>,
+  ): Promise<ZeffraLookup<T>> {
     const response = await this.send<T>(path, body)
-    if (!response.ok || response.payload.code !== 200) {
-      return null
+    if (response.ok && response.payload.code === 200 && response.payload.data) {
+      return { data: response.payload.data, kind: 'found' }
     }
-    return response.payload.data
+    if (response.status === 404 || response.payload.code === 404) {
+      return { kind: 'not_found' }
+    }
+    return {
+      kind: 'retryable_error',
+      message:
+        response.payload.message || `Zeffra lookup failed (${response.status})`,
+    }
   }
 
   private async send<T>(path: string, body: Record<string, unknown>) {
@@ -253,12 +322,19 @@ export class ZeffraClient {
         false,
       )
     }
-    let payload: ZeffraResponse<T>
+    let envelope: ZeffraResponse<unknown>
     try {
-      payload = (await response.json()) as ZeffraResponse<T>
-    } catch {
+      envelope = parseEnvelope(await response.json())
+    } catch (error) {
+      if (error instanceof ZeffraRequestError) {
+        throw error
+      }
       throw new ZeffraRequestError('Zeffra returned invalid JSON', false)
     }
-    return { ok: response.ok, payload }
+    return {
+      ok: response.ok,
+      payload: envelope as ZeffraResponse<T>,
+      status: response.status,
+    }
   }
 }

@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
 
-import { httpErrors } from '@fastify/sensible'
 import { and, eq } from 'drizzle-orm'
 
 import type { Db } from '@/db'
 import * as schema from '@/db/schema'
+import { badRequest, conflict, notFound } from '@/lib/domain-errors'
+import { findErrorCode } from '@/lib/errors'
 
 import type { WalletReferenceType } from './util'
 
@@ -80,15 +81,16 @@ export interface SettleInput extends WalletMutationInput {
 
 interface WalletMutation {
   balance: bigint
+  lockedAmount: bigint | null
   lockedBalance: bigint
   transactionAmount: bigint
-  type: 'credit' | 'debit' | 'lock' | 'unlock' | 'settle'
+  type: 'chargeback' | 'credit' | 'debit' | 'lock' | 'unlock' | 'settle'
   version: number
 }
 
 function assertPositiveAmount(amount: bigint, label = 'Amount') {
   if (amount <= 0n) {
-    throw httpErrors.badRequest(`${label} must be positive`)
+    throw badRequest(`${label} must be positive`)
   }
 }
 
@@ -96,7 +98,7 @@ export function assertLedgerMutation(mutation: LedgerMutation) {
   if (mutation.type === 'settle') {
     assertPositiveAmount(mutation.lockedAmount, 'Locked amount')
     if (mutation.payout < 0n) {
-      throw httpErrors.badRequest('Payout must not be negative')
+      throw badRequest('Payout must not be negative')
     }
     return
   }
@@ -114,10 +116,11 @@ export function applyLedgerMutation(
   switch (mutation.type) {
     case 'debit': {
       if (wallet.balance < mutation.amount) {
-        throw httpErrors.badRequest('Insufficient balance')
+        throw badRequest('Insufficient balance')
       }
       return {
         balance: wallet.balance - mutation.amount,
+        lockedAmount: null,
         lockedBalance: wallet.lockedBalance,
         transactionAmount: mutation.amount,
         type: mutation.type,
@@ -125,17 +128,23 @@ export function applyLedgerMutation(
       }
     }
     case 'chargeback': {
+      // A chargeback can exceed the available balance: the player already
+      // withdrew or wagered the credited funds. That debt is real, but it must
+      // be recorded deliberately (the caller raises a risk event) instead of
+      // quietly producing a balance that looks like a bug to every reader.
       return {
         balance: wallet.balance - mutation.amount,
+        lockedAmount: null,
         lockedBalance: wallet.lockedBalance,
         transactionAmount: mutation.amount,
-        type: 'debit',
+        type: 'chargeback',
         version,
       }
     }
     case 'credit': {
       return {
         balance: wallet.balance + mutation.amount,
+        lockedAmount: null,
         lockedBalance: wallet.lockedBalance,
         transactionAmount: mutation.amount,
         type: mutation.type,
@@ -144,10 +153,11 @@ export function applyLedgerMutation(
     }
     case 'lock': {
       if (wallet.balance < mutation.amount) {
-        throw httpErrors.badRequest('Insufficient balance')
+        throw badRequest('Insufficient balance')
       }
       return {
         balance: wallet.balance - mutation.amount,
+        lockedAmount: null,
         lockedBalance: wallet.lockedBalance + mutation.amount,
         transactionAmount: mutation.amount,
         type: mutation.type,
@@ -156,10 +166,11 @@ export function applyLedgerMutation(
     }
     case 'unlock': {
       if (wallet.lockedBalance < mutation.amount) {
-        throw httpErrors.badRequest('Insufficient locked balance')
+        throw badRequest('Insufficient locked balance')
       }
       return {
         balance: wallet.balance + mutation.amount,
+        lockedAmount: null,
         lockedBalance: wallet.lockedBalance - mutation.amount,
         transactionAmount: mutation.amount,
         type: mutation.type,
@@ -168,10 +179,11 @@ export function applyLedgerMutation(
     }
     case 'settle': {
       if (wallet.lockedBalance < mutation.lockedAmount) {
-        throw httpErrors.badRequest('Insufficient locked balance')
+        throw badRequest('Insufficient locked balance')
       }
       return {
         balance: wallet.balance + mutation.payout,
+        lockedAmount: mutation.lockedAmount,
         lockedBalance: wallet.lockedBalance - mutation.lockedAmount,
         transactionAmount: mutation.payout,
         type: mutation.type,
@@ -186,13 +198,17 @@ export function applyLedgerMutation(
 
 async function findReplay(
   tx: WalletTransaction,
-  walletId: string,
-  idempotencyKey: string,
+  input: WalletMutationInput,
+  mutation: LedgerMutation,
 ): Promise<WalletMutationResult | null> {
+  if (!input.idempotencyKey) {
+    return null
+  }
+
   const existing = await tx.query.walletTransaction.findFirst({
     where: and(
-      eq(schema.walletTransaction.walletId, walletId),
-      eq(schema.walletTransaction.idempotencyKey, idempotencyKey),
+      eq(schema.walletTransaction.walletId, input.walletId),
+      eq(schema.walletTransaction.idempotencyKey, input.idempotencyKey),
     ),
   })
 
@@ -202,11 +218,27 @@ async function findReplay(
 
   const wallet = await tx.query.wallet.findFirst({
     columns: { currency: true, userId: true },
-    where: eq(schema.wallet.id, walletId),
+    where: eq(schema.wallet.id, input.walletId),
   })
 
   if (!wallet) {
-    throw httpErrors.notFound('Wallet not found')
+    throw notFound('Wallet not found')
+  }
+
+  const expectedAmount =
+    mutation.type === 'settle' ? mutation.payout : mutation.amount
+  // A replay must match every field that shapes the balance, including the
+  // amount that settlement releases from the locked balance.
+  const expectedLockedAmount =
+    mutation.type === 'settle' ? mutation.lockedAmount : null
+  if (
+    existing.amount !== expectedAmount ||
+    existing.lockedAmount !== expectedLockedAmount ||
+    existing.type !== mutation.type ||
+    existing.referenceId !== input.reference.referenceId ||
+    existing.referenceType !== input.reference.referenceType
+  ) {
+    throw conflict('Idempotency key was used for a different mutation')
   }
 
   return {
@@ -228,7 +260,7 @@ async function lockWallet(tx: WalletTransaction, walletId: string) {
     .for('update')
 
   if (!wallet) {
-    throw httpErrors.notFound('Wallet not found')
+    throw notFound('Wallet not found')
   }
 
   return wallet
@@ -241,53 +273,114 @@ async function mutate(
 ): Promise<WalletMutationResult> {
   assertLedgerMutation(mutation)
 
+  // Lock before checking idempotency so concurrent requests serialize on the
+  // wallet row. The replay check must observe the transaction committed by the
+  // request that won the lock, rather than racing ahead of it.
+  const wallet = await lockWallet(tx, input.walletId)
+
   if (input.idempotencyKey) {
-    const replay = await findReplay(tx, input.walletId, input.idempotencyKey)
+    const replay = await findReplay(tx, input, mutation)
     if (replay) {
       return replay
     }
   }
 
-  const wallet = await lockWallet(tx, input.walletId)
   const next = applyLedgerMutation(wallet, mutation)
 
-  await tx
-    .update(schema.wallet)
-    .set({
-      balance: next.balance,
-      lockedBalance: next.lockedBalance,
-      version: next.version,
-    })
-    .where(eq(schema.wallet.id, input.walletId))
+  try {
+    // Keep the wallet update and ledger insert in a savepoint. If an external
+    // writer wins the unique idempotency constraint, rolling back this nested
+    // transaction prevents a partially-applied balance mutation; the outer
+    // transaction remains usable for the replay read below.
+    const transaction = await tx.transaction(async (savepoint) => {
+      const updated = await savepoint
+        .update(schema.wallet)
+        .set({
+          balance: next.balance,
+          lockedBalance: next.lockedBalance,
+          version: next.version,
+        })
+        // Optimistic guard: the row was locked above, so a concurrent writer
+        // can only have changed it if locking was bypassed. Refusing to write
+        // keeps balances from silently skipping a version.
+        .where(
+          and(
+            eq(schema.wallet.id, input.walletId),
+            eq(schema.wallet.version, wallet.version),
+          ),
+        )
+        .returning({ id: schema.wallet.id })
 
-  const [transaction] = await tx
-    .insert(schema.walletTransaction)
-    .values({
-      amount: next.transactionAmount,
+      if (updated.length === 0) {
+        throw new Error('Wallet changed while its mutation was pending')
+      }
+
+      const [inserted] = await savepoint
+        .insert(schema.walletTransaction)
+        .values({
+          amount: next.transactionAmount,
+          balanceAfter: next.balance,
+          id: randomUUID(),
+          idempotencyKey: input.idempotencyKey,
+          lockedAmount: next.lockedAmount,
+          referenceId: input.reference.referenceId,
+          referenceType: input.reference.referenceType,
+          type: next.type,
+          version: next.version,
+          walletId: input.walletId,
+        })
+        .returning()
+
+      if (!inserted) {
+        throw new Error('Failed to record wallet transaction')
+      }
+      return inserted
+    })
+
+    return {
       balanceAfter: next.balance,
-      id: randomUUID(),
-      idempotencyKey: input.idempotencyKey,
-      referenceId: input.reference.referenceId,
-      referenceType: input.reference.referenceType,
-      type: next.type,
+      currency: wallet.currency,
+      lockedBalanceAfter: next.lockedBalance,
+      replayed: false,
+      transactionId: transaction.id,
+      userId: wallet.userId,
       version: next.version,
-      walletId: input.walletId,
+    }
+  } catch (error) {
+    if (findErrorCode(error) !== '23505' || !input.idempotencyKey) {
+      throw error
+    }
+    const replay = await findReplay(tx, input, mutation)
+    if (!replay) {
+      throw error
+    }
+    return replay
+  }
+}
+
+/**
+ * Resolves the wallet balance a replayed request left behind. Betting flows use
+ * two ledger entries per bet (debit + optional payout); the last one that exists
+ * is the balance the client must see. Callers pass the keys in priority order.
+ */
+export async function finalBalanceAfter(
+  db: Pick<Db, 'query'>,
+  walletId: string,
+  idempotencyKeys: readonly string[],
+) {
+  for (const idempotencyKey of idempotencyKeys) {
+    const row = await db.query.walletTransaction.findFirst({
+      columns: { balanceAfter: true },
+      where: and(
+        eq(schema.walletTransaction.walletId, walletId),
+        eq(schema.walletTransaction.idempotencyKey, idempotencyKey),
+      ),
     })
-    .returning()
-
-  if (!transaction) {
-    throw new Error('Failed to record wallet transaction')
+    if (row) {
+      return row.balanceAfter
+    }
   }
-
-  return {
-    balanceAfter: next.balance,
-    currency: wallet.currency,
-    lockedBalanceAfter: next.lockedBalance,
-    replayed: false,
-    transactionId: transaction.id,
-    userId: wallet.userId,
-    version: next.version,
-  }
+  return null
 }
 
 export function debitInTransaction(tx: WalletTransaction, input: DebitInput) {

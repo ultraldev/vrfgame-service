@@ -1,3 +1,4 @@
+import { domainError } from '@/lib/domain-errors'
 import { PUBLIC_ERROR_CODE_SET } from '@/lib/error-codes'
 
 export const RISK_RULE_CODES = [
@@ -8,23 +9,42 @@ export const RISK_RULE_CODES = [
   'weekly_bet_cap',
   'daily_loss_cap',
   'weekly_loss_cap',
+  'daily_deposit_cap',
+  'daily_withdraw_cap',
   'withdraw_wagering',
 ] as const
 
 export type RiskRuleCode = (typeof RISK_RULE_CODES)[number]
 
-export const BET_LIMIT_KEYS = [
+/**
+ * Risk event types that suspend bonus payouts. They are declared once here so
+ * the database check constraint, the bonus gate, and ranking settlement cannot
+ * drift apart (the gate previously listed types the schema forbade, so it could
+ * never match).
+ */
+export const BONUS_HOLD_RISK_TYPES = [
+  'multi_account',
+  'collusion',
+  'bonus_abuse',
+] as const
+export type BonusHoldRiskType = (typeof BONUS_HOLD_RISK_TYPES)[number]
+
+export const CHARGEBACK_DEBT_RISK_TYPE = 'chargeback_debt'
+
+export const RISK_LIMIT_KEYS = [
   'singleBetCap',
   'dailyBetCap',
   'weeklyBetCap',
   'dailyLossCap',
   'weeklyLossCap',
+  'dailyDepositCap',
+  'dailyWithdrawCap',
 ] as const
 
-export type BetLimitKey = (typeof BET_LIMIT_KEYS)[number]
+export type RiskLimitKey = (typeof RISK_LIMIT_KEYS)[number]
 
 export function riskRejected(code: RiskRuleCode, message: string) {
-  return Object.assign(new Error(message), { code, statusCode: 403 })
+  return domainError(403, message, { code })
 }
 
 export function isRiskRejection(

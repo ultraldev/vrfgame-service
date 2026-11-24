@@ -32,6 +32,7 @@ export const WALLET_REFERENCES = {
   crashPayout: 'crash_payout',
   crashRefund: 'crash_refund',
   deposit: 'deposit',
+  depositFee: 'deposit_fee',
   depositRefund: 'deposit_refund',
   diceBet: 'dice_bet',
   dicePayout: 'dice_payout',
@@ -64,7 +65,11 @@ export type WalletReferenceType =
   (typeof WALLET_REFERENCES)[keyof typeof WALLET_REFERENCES]
 
 const EVENT_REFERENCE_TYPES = {
-  adjustment: [WALLET_REFERENCES.adminAdjust, WALLET_REFERENCES.expense],
+  adjustment: [
+    WALLET_REFERENCES.adminAdjust,
+    WALLET_REFERENCES.depositFee,
+    WALLET_REFERENCES.expense,
+  ],
   bet: [
     WALLET_REFERENCES.diceBet,
     WALLET_REFERENCES.crashBet,
@@ -140,7 +145,9 @@ export function transactionDirection(type: string): TransactionDirection {
 }
 
 export function ledgerTypesForDirection(direction: TransactionDirection) {
+  // `chargeback` is a debit that may overdraw the wallet; it stays in the
+  // debit direction so history keeps the same shape.
   return direction === 'credit'
     ? (['credit', 'unlock', 'settle'] as const)
-    : (['debit', 'lock'] as const)
+    : (['chargeback', 'debit', 'lock'] as const)
 }

@@ -37,6 +37,10 @@ export const Query = z.object({
   currency: z.string().optional(),
 })
 
+export const CurrencyParams = z.object({
+  currency: z.string().trim().min(1).max(16),
+})
+
 export const TransactionsQuery = z
   .object({
     currency: z.string().trim().min(1).optional(),
@@ -84,10 +88,10 @@ export const Wagering = z.object({
   balance: z.string(),
   capAmount: z.string().nullable(),
   currency: z.string(),
-  occupiedAmount: z.string(),
   ratio: z.number().int().nonnegative(),
   wageringAmount: z.string(),
   withdrawableAmount: z.string(),
+  withdrawnAmount: z.string(),
 })
 
 z.globalRegistry.add(Wagering, { id: 'WalletWagering' })
