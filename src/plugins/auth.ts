@@ -2,11 +2,22 @@ import { fromNodeHeaders } from 'better-auth/node'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import fp from 'fastify-plugin'
 
-import { createAuth } from '@/lib/auth'
+import { createAuth, cookieFromContext } from '@/lib/auth'
 import type { Auth } from '@/lib/auth'
+import { forbidden, unauthorized } from '@/lib/domain-errors'
+import { attributeUserFromCookie } from '@/modules/acquisition/service'
 
 type Guard = (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>
 type AuthSession = Auth['$Infer']['Session']
+
+function session(request: FastifyRequest) {
+  const currentSession = request.session
+  const currentUser = request.user
+  if (!currentSession || !currentUser) {
+    throw unauthorized('Authentication required')
+  }
+  return { session: currentSession, user: currentUser }
+}
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -26,12 +37,11 @@ declare module 'fastify' {
   }
 }
 
-function auth(
-  fastify: FastifyInstance,
-  _options: unknown,
-  done: (error?: Error) => void,
-) {
-  const instance = createAuth(fastify.db, fastify.config)
+function auth(fastify: FastifyInstance, _options: unknown) {
+  const instance = createAuth(fastify.db, fastify.config, {
+    onUserCreated: (userId, context) =>
+      attributeUserFromCookie(fastify.db, userId, cookieFromContext(context)),
+  })
 
   async function optional(request: FastifyRequest) {
     const result = await instance.api.getSession({
@@ -50,10 +60,9 @@ function auth(
       request.user.operatorExpiresAt &&
       new Date(request.user.operatorExpiresAt).getTime() <= Date.now()
     ) {
-      throw Object.assign(
-        fastify.httpErrors.forbidden('This operator account has expired'),
-        { code: 'virtual_account_expired' },
-      )
+      throw forbidden('This operator account has expired', {
+        code: 'virtual_account_expired',
+      })
     }
 
     if (
@@ -61,14 +70,7 @@ function auth(
       (!request.user.banExpires ||
         new Date(request.user.banExpires).getTime() > Date.now())
     ) {
-      throw Object.assign(
-        fastify.httpErrors.forbidden(
-          request.user.banReason
-            ? `Account is banned: ${request.user.banReason}`
-            : 'Account is banned',
-        ),
-        { code: 'user_banned' },
-      )
+      throw forbidden('Account is banned', { code: 'user_banned' })
     }
   }
 
@@ -77,15 +79,6 @@ function auth(
     if (!request.user) {
       return reply.unauthorized('Authentication required')
     }
-  }
-
-  function session(request: FastifyRequest) {
-    const currentSession = request.session
-    const currentUser = request.user
-    if (!currentSession || !currentUser) {
-      throw fastify.httpErrors.unauthorized('Authentication required')
-    }
-    return { session: currentSession, user: currentUser }
   }
 
   function roles(allowedRoles: string[]): Guard {
@@ -110,7 +103,6 @@ function auth(
     roles,
     session,
   })
-  done()
 }
 
 export default fp(auth, { name: 'auth' })

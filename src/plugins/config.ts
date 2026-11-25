@@ -13,13 +13,8 @@ declare module 'fastify' {
   }
 }
 
-function config(
-  fastify: FastifyInstance,
-  options: Options,
-  done: (error?: Error) => void,
-) {
+function config(fastify: FastifyInstance, options: Options) {
   fastify.decorate('config', options.config)
-  done()
 }
 
 export default fp(config, { name: 'config' })

@@ -3,11 +3,7 @@ import type { FastifyInstance, FastifyPluginOptions } from 'fastify'
 
 import { API_PREFIX } from '@/lib/api'
 
-function routes(
-  fastify: FastifyInstance,
-  _options: FastifyPluginOptions,
-  done: (error?: Error) => void,
-) {
+function routes(fastify: FastifyInstance, _options: FastifyPluginOptions) {
   fastify.route({
     handler: async (request, reply) => {
       const url = new URL(request.url, fastify.config.BETTER_AUTH_URL)
@@ -27,7 +23,10 @@ function routes(
       for (const [key, value] of response.headers) {
         reply.header(key, value)
       }
-      return reply.send(response.body ? await response.text() : null)
+      if (!response.body) {
+        return reply.send()
+      }
+      return reply.send(Buffer.from(await response.arrayBuffer()))
     },
     method: ['GET', 'POST'],
     schema: {
@@ -35,7 +34,6 @@ function routes(
     },
     url: `${API_PREFIX}/auth/*`,
   })
-  done()
 }
 
 export default routes

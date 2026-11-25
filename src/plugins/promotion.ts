@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import fp from 'fastify-plugin'
 
 import { PromotionRuntime } from '@/modules/promotion/runtime'
+import { registerRuntime } from '@/plugins/runtime'
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -9,23 +10,10 @@ declare module 'fastify' {
   }
 }
 
-function promotion(
-  fastify: FastifyInstance,
-  _options: unknown,
-  done: (error?: Error) => void,
-) {
+function promotion(fastify: FastifyInstance, _options: unknown) {
   const runtime = new PromotionRuntime(fastify.db, fastify.redis, fastify.log)
   fastify.decorate('promotionRuntime', runtime)
-
-  fastify.addHook('onReady', async () => {
-    if (fastify.config.NODE_ENV !== 'test') {
-      await runtime.start()
-    }
-  })
-  fastify.addHook('onClose', async () => {
-    await runtime.stop()
-  })
-  done()
+  registerRuntime(fastify, runtime)
 }
 
 export default fp(promotion, { name: 'promotion' })

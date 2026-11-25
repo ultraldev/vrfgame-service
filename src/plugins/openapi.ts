@@ -1,4 +1,5 @@
 import swagger from '@fastify/swagger'
+import type { SwaggerTransform } from '@fastify/swagger'
 import {
   jsonSchemaTransform,
   jsonSchemaTransformObject,
@@ -6,11 +7,33 @@ import {
 import type { FastifyInstance } from 'fastify'
 import fp from 'fastify-plugin'
 
-function openapi(
-  fastify: FastifyInstance,
-  _options: unknown,
-  done: (error?: Error) => void,
-) {
+function uploadTransform(document: Parameters<SwaggerTransform>[0]) {
+  const transformed = jsonSchemaTransform(document)
+  if (document.schema?.operationId !== 'createUpload') {
+    return transformed
+  }
+  return {
+    ...transformed,
+    schema: {
+      ...transformed.schema,
+      body: {
+        additionalProperties: false,
+        properties: {
+          file: {
+            description:
+              'Image file. Maximum size is 5 MiB. The server validates bytes and converts the image to WebP.',
+            format: 'binary',
+            type: 'string',
+          },
+        },
+        required: ['file'],
+        type: 'object',
+      },
+    },
+  }
+}
+
+function openapi(fastify: FastifyInstance, _options: unknown) {
   fastify.register(swagger, {
     openapi: {
       info: {
@@ -19,10 +42,9 @@ function openapi(
         version: '1.0.0',
       },
     },
-    transform: jsonSchemaTransform,
+    transform: uploadTransform,
     transformObject: jsonSchemaTransformObject,
   })
-  done()
 }
 
 export default fp(openapi, { name: 'openapi' })

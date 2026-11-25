@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import fp from 'fastify-plugin'
 
 import { RaffleRuntime } from '@/modules/raffle/runtime'
+import { registerRuntime } from '@/plugins/runtime'
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -9,11 +10,7 @@ declare module 'fastify' {
   }
 }
 
-function raffle(
-  fastify: FastifyInstance,
-  _options: unknown,
-  done: (error?: Error) => void,
-) {
+function raffle(fastify: FastifyInstance, _options: unknown) {
   const runtime = new RaffleRuntime(
     fastify.db,
     fastify.redis,
@@ -21,16 +18,7 @@ function raffle(
     fastify.log,
   )
   fastify.decorate('raffle', runtime)
-
-  fastify.addHook('onReady', async () => {
-    if (fastify.config.NODE_ENV !== 'test') {
-      await runtime.start()
-    }
-  })
-  fastify.addHook('onClose', async () => {
-    await runtime.stop()
-  })
-  done()
+  registerRuntime(fastify, runtime)
 }
 
 export default fp(raffle, { name: 'raffle' })

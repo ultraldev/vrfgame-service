@@ -1,11 +1,15 @@
 import type { FastifyInstance } from 'fastify'
 import fp from 'fastify-plugin'
 
-function request(
-  fastify: FastifyInstance,
-  _options: unknown,
-  done: (error?: Error) => void,
-) {
+function redactQuery(url: string) {
+  const parsed = new URL(url, 'http://internal')
+  for (const key of parsed.searchParams.keys()) {
+    parsed.searchParams.set(key, '[REDACTED]')
+  }
+  return `${parsed.pathname}${parsed.search}`
+}
+
+function request(fastify: FastifyInstance, _options: unknown) {
   fastify.addHook('onSend', (req, reply, payload, next) => {
     reply.header('X-Request-Id', req.id)
     next(null, payload)
@@ -19,11 +23,12 @@ function request(
       method: req.method,
       requestId: req.id,
       statusCode,
-      url: req.url,
+      url: redactQuery(req.url),
       userId: userId ?? null,
     }
     const requestId = req.id.slice(0, 8)
-    const message = `${req.method} ${req.url} ${statusCode} ${durationMs}ms req=${requestId}${userId ? ` user=${userId}` : ''}`
+    const safeUrl = redactQuery(req.url)
+    const message = `${req.method} ${safeUrl} ${statusCode} ${durationMs}ms req=${requestId}${userId ? ` user=${userId}` : ''}`
 
     if (statusCode >= 500) {
       req.log.error(log, message)
@@ -34,7 +39,6 @@ function request(
     }
     nextHook()
   })
-  done()
 }
 
 export default fp(request, { name: 'request' })

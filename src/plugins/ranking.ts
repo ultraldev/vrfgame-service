@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import fp from 'fastify-plugin'
 
 import { RankingRuntime } from '@/modules/ranking/runtime'
+import { registerRuntime } from '@/plugins/runtime'
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -9,23 +10,10 @@ declare module 'fastify' {
   }
 }
 
-function ranking(
-  fastify: FastifyInstance,
-  _options: unknown,
-  done: (error?: Error) => void,
-) {
+function ranking(fastify: FastifyInstance, _options: unknown) {
   const runtime = new RankingRuntime(fastify.db, fastify.redis, fastify.log)
   fastify.decorate('rankingRuntime', runtime)
-
-  fastify.addHook('onReady', async () => {
-    if (fastify.config.NODE_ENV !== 'test') {
-      await runtime.start()
-    }
-  })
-  fastify.addHook('onClose', async () => {
-    await runtime.stop()
-  })
-  done()
+  registerRuntime(fastify, runtime)
 }
 
 export default fp(ranking, { name: 'ranking' })
