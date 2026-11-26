@@ -315,22 +315,21 @@ describe('KuCoin Pay', () => {
   describe('adapter webhooks', () => {
     it('verifies and parses completed on-chain deposits', () => {
       const input = webhook()
-      const result = input.adapter.verifyWebhook(input.rawBody, {
-        'pay-api-sign': input.signature,
-        'pay-api-timestamp': input.timestamp,
-      })
-      expect(result.eventType).toBe('onchain_payment')
-      if (result.eventType !== 'onchain_payment') {
-        throw new Error('Expected on-chain callback')
-      }
-      expect(result.events[0]).toMatchObject({
-        amount: '10.00',
-        chain: 'TRON',
+      expect(
+        input.adapter.verifyWebhook(input.rawBody, {
+          'pay-api-sign': input.signature,
+          'pay-api-timestamp': input.timestamp,
+        }),
+      ).toBeTruthy()
+      const parsed = input.adapter.parseWebhook(input.rawBody)
+      expect(parsed.events[0]).toMatchObject({
+        amount: 10_000_000n,
+        asset: { chain: 'TRON', symbol: 'USDT' },
+        merchantOrderNo: 'deposit-1',
         providerOrderId: 'kpo_1',
         providerTxId: 'asset-1',
-        requestId: 'deposit-1',
         status: 'succeeded',
-        symbol: 'USDT',
+        type: 'deposit',
       })
     })
 
@@ -387,19 +386,58 @@ describe('KuCoin Pay', () => {
         fields: payload,
         timestamp,
       })
-      const result = adapter.verifyWebhook(
-        Buffer.from(JSON.stringify(payload)),
-        {
+      const body = Buffer.from(JSON.stringify(payload))
+      expect(
+        adapter.verifyWebhook(body, {
           'pay-api-sign': signRequest(signingString, privateKey),
           'pay-api-timestamp': timestamp,
-        },
-      )
-      expect(result.eventType).toBe('payout')
-      expect(result.events?.[0]).toMatchObject({
-        amount: '10.00',
-        requestId: 'withdraw-1',
+        }),
+      ).toBeTruthy()
+      expect(adapter.parseWebhook(body).events[0]).toMatchObject({
+        amount: 10_000_000n,
+        merchantOrderNo: 'withdraw-1',
         status: 'succeeded',
         type: 'withdrawal',
+      })
+    })
+  })
+
+  describe('withdrawal quoting', () => {
+    it('deducts both provider and platform fees from the receive amount', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn<typeof fetch>(() =>
+          Promise.resolve(
+            jsonResponse({
+              code: '200',
+              data: { withdrawAmount: '10', withdrawFee: '0.1' },
+              success: true,
+            }),
+          ),
+        ),
+      )
+      const adapter = new KuCoinPayAdapter({
+        apiBaseUrl: 'https://pay.example/api/kucoinpay',
+        apiKey: 'api-key',
+        platformPublicKey: publicKey,
+        privateKey,
+        subMerchantId: 'sub-merchant',
+      })
+
+      await expect(
+        adapter.quoteWithdrawal({
+          amount: 10_000_000n,
+          asset: { chain: 'TRON', symbol: 'USDT' },
+          currency: 'USDT',
+          decimals: 6,
+          destination: '',
+          platformFee: 500_000n,
+          requestId: 'withdraw-quote',
+        }),
+      ).resolves.toStrictEqual({
+        platformFee: 500_000n,
+        providerFee: 100_000n,
+        receiveAmount: 9_400_000n,
       })
     })
   })

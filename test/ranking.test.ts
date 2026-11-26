@@ -75,7 +75,7 @@ describe('ranking routes', () => {
     vi.spyOn(app.auth.api, 'getSession').mockResolvedValue(null)
     const response = await app.inject({
       method: 'GET',
-      url: '/api/v1/ranking/rewards',
+      url: '/api/v1/rankings/rewards',
     })
     expect(response.statusCode).toBe(401)
   })

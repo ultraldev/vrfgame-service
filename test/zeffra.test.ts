@@ -141,9 +141,14 @@ describe('Zeffra', () => {
     })
 
     expect(result).toStrictEqual({
-      authUrl: 'https://zeffra.example/auth',
-      needAuth: true,
-      providerOrderNo: 'zf-1',
+      address: null,
+      expiresAt: null,
+      providerOrderId: 'zf-1',
+      providerPayload: {
+        authUrl: 'https://zeffra.example/auth',
+        needAuth: true,
+      },
+      redirectUrl: 'https://zeffra.example/auth',
     })
     expect(request.body).toBeTypeOf('string')
     const body = request.body ?? ''
@@ -159,6 +164,41 @@ describe('Zeffra', () => {
       merchant_order_no: 'deposit-1',
       notify_url: 'https://game.example/api/v1/webhooks/zeffra',
       payment_code: '111',
+    })
+  })
+
+  it('distinguishes missing orders from transient query failures', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          Response.json(
+            { code: 404, data: null, message: 'order not found' },
+            { status: 404 },
+          ),
+        ),
+      ),
+    )
+    await expect(adapter().queryPayout('missing')).resolves.toStrictEqual({
+      found: false,
+      reason: 'not_found',
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          Response.json(
+            { code: 500, data: null, message: 'provider unavailable' },
+            { status: 500 },
+          ),
+        ),
+      ),
+    )
+    await expect(adapter().queryPayout('unknown')).resolves.toStrictEqual({
+      failureReason: 'provider unavailable',
+      found: false,
+      reason: 'retryable_error',
     })
   })
 
@@ -212,7 +252,8 @@ describe('Zeffra', () => {
     expect(result).toStrictEqual({
       confirmUrl: 'https://zeffra.example/confirm',
       needUserConfirm: true,
-      providerOrderNo: 'zf-2',
+      providerOrderId: 'zf-2',
+      providerPayload: {},
     })
     const body = captured.body ?? ''
     const headers = new Headers(captured.headers)
@@ -236,11 +277,11 @@ describe('Zeffra', () => {
       order_no: 'zf-1',
       status: 2,
     })
-    expect(ZeffraAdapter.parseWebhook(deposit.rawBody)).toMatchObject({
-      amount: '1000',
+    expect(adapter().parseWebhook(deposit.rawBody).events[0]).toMatchObject({
+      amount: 1000n,
       currency: 'USD',
       merchantOrderNo: 'deposit-1',
-      providerOrderNo: 'zf-1',
+      providerOrderId: 'zf-1',
       status: 'succeeded',
       type: 'deposit',
     })
@@ -253,13 +294,13 @@ describe('Zeffra', () => {
       order_no: 'zf-2',
       status: 3,
     })
-    expect(ZeffraAdapter.parseWebhook(payout.rawBody)).toMatchObject({
-      amount: '970',
-      failReason: 'rejected',
+    expect(adapter().parseWebhook(payout.rawBody).events[0]).toMatchObject({
+      amount: 970n,
+      failureReason: 'rejected',
       merchantOrderNo: 'payout-1',
-      providerOrderNo: 'zf-2',
+      providerOrderId: 'zf-2',
       status: 'failed',
-      type: 'payout',
+      type: 'withdrawal',
     })
 
     const refund = signedHeaders({
@@ -269,19 +310,19 @@ describe('Zeffra', () => {
       refund_no: 'refund-1',
       refund_status: 3,
     })
-    expect(ZeffraAdapter.parseWebhook(refund.rawBody)).toMatchObject({
-      amount: '250',
+    expect(adapter().parseWebhook(refund.rawBody).events[0]).toMatchObject({
+      amount: 250n,
       currency: 'USD',
       merchantOrderNo: 'deposit-1',
-      providerOrderNo: 'refund-1',
+      providerOrderId: 'refund-1',
       status: 'succeeded',
       type: 'refund',
     })
   })
 
   it('rejects malformed callback JSON with a client error', () => {
-    expect(() => ZeffraAdapter.parseWebhook(Buffer.from('{'))).toThrow(
-      'Invalid Zeffra callback body',
+    expect(() => adapter().parseWebhook(Buffer.from('{'))).toThrow(
+      'zeffra callback body is not valid JSON',
     )
   })
 

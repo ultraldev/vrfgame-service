@@ -7,6 +7,7 @@ import {
   HiloStartInput,
 } from '@/modules/game/hilo/schema'
 import {
+  applyHiloRtpBps,
   availableDirections,
   bpsToCenti,
   canCashOutHilo,
@@ -39,14 +40,38 @@ describe('hilo rules', () => {
   })
 
   it('compounds multipliers in bps and respects the cap', () => {
-    const step = getHiloMultiplierBps(7, 'higher', 400)
-    expect(step).toBe(17_828)
-    expect(bpsToCenti(step)).toBe(178)
-    expect(formatMultiplierBps(step)).toBe('1.7828')
+    // 7 winning cards out of 13 is a fair 13/7 multiplier; the house edge is
+    // applied once on the accumulated multiplier, not on every step.
+    const step = getHiloMultiplierBps(7, 'higher')
+    expect(step).toBe(18_571)
+    expect(bpsToCenti(step)).toBe(185)
+    expect(formatMultiplierBps(step)).toBe('1.8571')
+    expect(applyHiloRtpBps(step, 9600)).toBe(17_828)
     expect(compoundHiloMultiplierBps(HILO_ONE_BPS, step)).toBe(step)
+  })
+
+  it('never compounds past the maximum multiplier', () => {
+    const step = getHiloMultiplierBps(7, 'higher')
     expect(compoundHiloMultiplierBps(HILO_MAX_MULTIPLIER_BPS, step)).toBe(
       HILO_MAX_MULTIPLIER_BPS,
     )
+  })
+
+  it('applies the configured RTP once instead of compounding the edge', () => {
+    const single = getHiloMultiplierBps(7, 'higher')
+    expect(applyHiloRtpBps(single, 9600)).toBe(
+      Math.floor((single * 9600) / 10_000),
+    )
+
+    let fair = HILO_ONE_BPS
+    for (let step = 0; step < 5; step += 1) {
+      fair = compoundHiloMultiplierBps(fair, single)
+    }
+    const paid = applyHiloRtpBps(fair, 9600)
+    expect(paid).toBe(Math.floor((fair * 9600) / 10_000))
+    // The paid multiplier must stay near the configured 96% RTP; compounding
+    // the edge would have pushed it to ~81%.
+    expect(paid / fair).toBeGreaterThan(0.95)
   })
 
   it('draws deterministic cards in the expected range', () => {
@@ -133,21 +158,24 @@ describe('hilo routes', () => {
 
     const responses = await Promise.all([
       app.inject({ method: 'GET', url: '/api/v1/games/hilo/seeds/active' }),
-      app.inject({ method: 'POST', url: '/api/v1/games/hilo/seeds/rotate' }),
+      app.inject({ method: 'POST', url: '/api/v1/games/hilo/seeds/rotations' }),
       app.inject({ method: 'GET', url: '/api/v1/games/hilo/bets' }),
       app.inject({ method: 'GET', url: '/api/v1/games/hilo/bets/active' }),
       app.inject({
+        headers: { 'idempotency-key': 'skip-guard' },
         method: 'POST',
         url: `/api/v1/games/hilo/bets/${betId}/skips`,
       }),
       app.inject({
         body: { direction: 'higher' },
+        headers: { 'idempotency-key': 'guess-guard' },
         method: 'POST',
         url: `/api/v1/games/hilo/bets/${betId}/guesses`,
       }),
       app.inject({
+        headers: { 'idempotency-key': 'cashout-guard' },
         method: 'POST',
-        url: `/api/v1/games/hilo/bets/${betId}/cashout`,
+        url: `/api/v1/games/hilo/bets/${betId}/cashouts`,
       }),
     ])
 

@@ -91,7 +91,7 @@ describe('raffle routes', () => {
     vi.spyOn(app.auth.api, 'getSession').mockResolvedValue(null)
     const roundId = '00000000-0000-4000-8000-000000000000'
     const responses = await Promise.all([
-      app.inject({ method: 'GET', url: '/api/v1/raffles/history' }),
+      app.inject({ method: 'GET', url: '/api/v1/raffles/entries' }),
       app.inject({
         body: { shares: 1 },
         headers: { 'idempotency-key': 'raffle-entry-1' },

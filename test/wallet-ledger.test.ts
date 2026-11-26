@@ -14,6 +14,7 @@ describe('wallet ledger mutations', () => {
       applyLedgerMutation(wallet, { amount: 2500n, type: 'debit' }),
     ).toStrictEqual({
       balance: 7500n,
+      lockedAmount: null,
       lockedBalance: 2000n,
       transactionAmount: 2500n,
       type: 'debit',
@@ -26,6 +27,7 @@ describe('wallet ledger mutations', () => {
       applyLedgerMutation(wallet, { amount: 2500n, type: 'credit' }),
     ).toStrictEqual({
       balance: 12_500n,
+      lockedAmount: null,
       lockedBalance: 2000n,
       transactionAmount: 2500n,
       type: 'credit',
@@ -38,6 +40,7 @@ describe('wallet ledger mutations', () => {
       applyLedgerMutation(wallet, { amount: 2500n, type: 'lock' }),
     ).toStrictEqual({
       balance: 7500n,
+      lockedAmount: null,
       lockedBalance: 4500n,
       transactionAmount: 2500n,
       type: 'lock',
@@ -50,6 +53,7 @@ describe('wallet ledger mutations', () => {
       applyLedgerMutation(wallet, { amount: 1500n, type: 'unlock' }),
     ).toStrictEqual({
       balance: 11_500n,
+      lockedAmount: null,
       lockedBalance: 500n,
       transactionAmount: 1500n,
       type: 'unlock',
@@ -66,6 +70,7 @@ describe('wallet ledger mutations', () => {
       }),
     ).toStrictEqual({
       balance: 13_250n,
+      lockedAmount: 1500n,
       lockedBalance: 500n,
       transactionAmount: 3250n,
       type: 'settle',
@@ -82,6 +87,7 @@ describe('wallet ledger mutations', () => {
       }),
     ).toStrictEqual({
       balance: 10_000n,
+      lockedAmount: 1500n,
       lockedBalance: 500n,
       transactionAmount: 0n,
       type: 'settle',
@@ -94,9 +100,10 @@ describe('wallet ledger mutations', () => {
       applyLedgerMutation(wallet, { amount: 12_500n, type: 'chargeback' }),
     ).toStrictEqual({
       balance: -2500n,
+      lockedAmount: null,
       lockedBalance: 2000n,
       transactionAmount: 12_500n,
-      type: 'debit',
+      type: 'chargeback',
       version: 8,
     })
   })
@@ -147,5 +154,26 @@ describe('wallet ledger mutations', () => {
         type: 'settle',
       }),
     ).toThrow('Insufficient locked balance')
+  })
+})
+
+describe('ledger mutation type fidelity', () => {
+  it('records a chargeback as its own ledger type', () => {
+    expect(
+      applyLedgerMutation(wallet, { amount: 500n, type: 'chargeback' }),
+    ).toMatchObject({ type: 'chargeback' })
+  })
+
+  it('carries the settled locked amount so a replay can compare it', () => {
+    expect(
+      applyLedgerMutation(wallet, {
+        lockedAmount: 1500n,
+        payout: 0n,
+        type: 'settle',
+      }),
+    ).toMatchObject({ lockedAmount: 1500n })
+    expect(
+      applyLedgerMutation(wallet, { amount: 100n, type: 'debit' }),
+    ).toMatchObject({ lockedAmount: null })
   })
 })

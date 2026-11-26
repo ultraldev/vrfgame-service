@@ -47,24 +47,24 @@ describe('case routes', () => {
     vi.spyOn(app.auth.api, 'getSession').mockResolvedValue(null)
     const openId = '00000000-0000-4000-8000-000000000000'
     const responses = await Promise.all([
-      app.inject({ method: 'GET', url: '/api/v1/case-seeds/active' }),
-      app.inject({ method: 'POST', url: '/api/v1/case-seeds/rotate' }),
+      app.inject({ method: 'GET', url: '/api/v1/cases/seeds/active' }),
+      app.inject({ method: 'POST', url: '/api/v1/cases/seeds/rotations' }),
       app.inject({
         body: { clientSeed: 'client', crateSlug: 'starter' },
         headers: { 'idempotency-key': 'open-1' },
         method: 'POST',
-        url: '/api/v1/case-opens',
+        url: '/api/v1/openings',
       }),
       app.inject({
         body: { clientSeed: 'client', count: 2, crateSlug: 'starter' },
         headers: { 'idempotency-key': 'batch-1' },
         method: 'POST',
-        url: '/api/v1/case-opens/batch',
+        url: '/api/v1/openings/batches',
       }),
-      app.inject({ method: 'GET', url: '/api/v1/case-opens' }),
+      app.inject({ method: 'GET', url: '/api/v1/openings' }),
       app.inject({
         method: 'GET',
-        url: `/api/v1/case-opens/${openId}/verify`,
+        url: `/api/v1/openings/${openId}/verification`,
       }),
     ])
 
@@ -77,7 +77,7 @@ describe('case routes', () => {
     const app = await build()
     const response = await app.inject({
       method: 'GET',
-      url: '/api/v1/crates?limit=51',
+      url: '/api/v1/cases?limit=51',
     })
     expect(response.statusCode).toBe(400)
   })

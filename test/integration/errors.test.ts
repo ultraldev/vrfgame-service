@@ -115,3 +115,50 @@ describe('error handling', () => {
     })
   })
 })
+
+describe('public error messages', () => {
+  it('replaces the message of an error that only carries a status code', async () => {
+    const app = await build((instance) => {
+      instance.get('/test/unmarked-4xx', () => {
+        throw Object.assign(new Error('internal ledger detail'), {
+          statusCode: 409,
+        })
+      })
+    })
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/test/unmarked-4xx',
+    })
+
+    expect(response.statusCode).toBe(409)
+    expect(response.json()).toStrictEqual({
+      error: 'Conflict',
+      message: 'Conflict',
+      statusCode: 409,
+    })
+  })
+
+  it('keeps messages of errors that opt in with expose', async () => {
+    const app = await build((instance) => {
+      instance.get('/test/exposed-4xx', () => {
+        throw Object.assign(new Error('Case not found'), {
+          expose: true,
+          statusCode: 404,
+        })
+      })
+    })
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/test/exposed-4xx',
+    })
+
+    expect(response.statusCode).toBe(404)
+    expect(response.json()).toStrictEqual({
+      error: 'Not Found',
+      message: 'Case not found',
+      statusCode: 404,
+    })
+  })
+})

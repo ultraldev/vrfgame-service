@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises'
+
 import type { FastifyBaseLogger } from 'fastify'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -108,5 +110,96 @@ describe(BackgroundJobs, () => {
       running: false,
     })
     await jobs.stop()
+  })
+
+  it('drops leadership when lease renewal fails', async () => {
+    vi.useFakeTimers()
+    const lock: LeaderLock = {
+      acquire: vi
+        .fn<LeaderLock['acquire']>()
+        .mockResolvedValueOnce(true)
+        .mockResolvedValue(false),
+      release: vi.fn<LeaderLock['release']>(() => Promise.resolve()),
+      renew: vi
+        .fn<LeaderLock['renew']>()
+        .mockRejectedValue(new Error('redis unavailable')),
+    }
+    const onLose = vi.fn<() => void>()
+    const jobs = new BackgroundJobs(lock, logger(), [
+      {
+        intervalMs: 60_000,
+        leaderKey: 'job:leader',
+        name: 'job',
+        onLose,
+        run: () => Promise.resolve(),
+      },
+    ])
+
+    await jobs.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(jobs.getStatuses()[0]?.leader).toBeTruthy()
+
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(onLose).toHaveBeenCalledOnce()
+    expect(jobs.getStatuses()[0]?.leader).toBeFalsy()
+    await jobs.stop()
+  })
+})
+
+describe('background job shutdown', () => {
+  it('aborts a running job so shutdown does not wait for it', async () => {
+    const pending = Promise.withResolvers<null>()
+    let received: AbortSignal | undefined
+    const jobs = new BackgroundJobs(leaderLock(), logger(), [
+      {
+        intervalMs: 1000,
+        leaderKey: 'job:leader',
+        name: 'job',
+        run: async (signal) => {
+          received = signal
+          signal.addEventListener('abort', () => pending.resolve(null), {
+            once: true,
+          })
+          await pending.promise
+        },
+      },
+    ])
+
+    await jobs.start()
+    await delay(5)
+    expect(received?.aborted).toBeFalsy()
+
+    await jobs.stop()
+    expect(received?.aborted).toBeTruthy()
+  })
+
+  it('stops after the timeout when a job ignores the abort signal', async () => {
+    const stuck = Promise.withResolvers<null>()
+    const jobs = new BackgroundJobs(
+      leaderLock(),
+      logger(),
+      [
+        {
+          intervalMs: 1000,
+          leaderKey: 'job:leader',
+          name: 'stuck',
+          run: async () => {
+            await stuck.promise
+          },
+        },
+      ],
+      '00000000-0000-4000-8000-000000000001',
+      { stopTimeoutMs: 10 },
+    )
+
+    await jobs.start()
+    await delay(5)
+
+    const stopped = await Promise.race([
+      jobs.stop().then(() => 'stopped'),
+      delay(200).then(() => 'hung'),
+    ])
+    expect(stopped).toBe('stopped')
+    stuck.resolve(null)
   })
 })

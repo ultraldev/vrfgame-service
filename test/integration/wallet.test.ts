@@ -1,6 +1,11 @@
 import { build } from '@test/helper'
 import { describe, expect, it } from 'vitest'
 
+import {
+  ledgerTypesForDirection,
+  transactionDirection,
+} from '@/modules/wallet/util'
+
 describe('wallet routes', () => {
   it('requires authentication for transaction history', async () => {
     const app = await build()
@@ -32,5 +37,12 @@ describe('wallet routes', () => {
       message: 'Request validation failed',
       statusCode: 400,
     })
+  })
+})
+
+describe('wallet ledger constraints', () => {
+  it('exposes chargeback as a debit direction', () => {
+    expect(transactionDirection('chargeback')).toBe('debit')
+    expect(ledgerTypesForDirection('debit')).toContain('chargeback')
   })
 })

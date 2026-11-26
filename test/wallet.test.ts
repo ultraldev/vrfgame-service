@@ -51,7 +51,7 @@ describe('wallet transaction helpers', () => {
       credit: 'credit',
       creditTypes: ['credit', 'unlock', 'settle'],
       debit: 'debit',
-      debitTypes: ['debit', 'lock'],
+      debitTypes: ['chargeback', 'debit', 'lock'],
       lock: 'debit',
       settle: 'credit',
       unlock: 'credit',

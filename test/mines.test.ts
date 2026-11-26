@@ -122,7 +122,10 @@ describe('mines routes', () => {
     const betId = '00000000-0000-4000-8000-000000000000'
     const responses = await Promise.all([
       app.inject({ method: 'GET', url: '/api/v1/games/mines/seeds/active' }),
-      app.inject({ method: 'POST', url: '/api/v1/games/mines/seeds/rotate' }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/games/mines/seeds/rotations',
+      }),
       app.inject({ method: 'GET', url: '/api/v1/games/mines/bets' }),
       app.inject({ method: 'GET', url: '/api/v1/games/mines/bets/active' }),
       app.inject({
@@ -132,7 +135,7 @@ describe('mines routes', () => {
       }),
       app.inject({
         method: 'POST',
-        url: `/api/v1/games/mines/bets/${betId}/cashout`,
+        url: `/api/v1/games/mines/bets/${betId}/cashouts`,
       }),
     ])
 

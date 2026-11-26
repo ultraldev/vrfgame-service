@@ -159,11 +159,11 @@ describe('dice routes', () => {
 
     const responses = await Promise.all([
       app.inject({ method: 'GET', url: '/api/v1/games/dice/seeds/active' }),
-      app.inject({ method: 'POST', url: '/api/v1/games/dice/seeds/rotate' }),
+      app.inject({ method: 'POST', url: '/api/v1/games/dice/seeds/rotations' }),
       app.inject({ method: 'GET', url: '/api/v1/games/dice/bets' }),
       app.inject({
         method: 'GET',
-        url: '/api/v1/games/dice/bets/00000000-0000-4000-8000-000000000000/verify',
+        url: '/api/v1/games/dice/bets/00000000-0000-4000-8000-000000000000/verification',
       }),
     ])
 

@@ -31,6 +31,17 @@ describe('risk helpers', () => {
     expect(
       UpdateLimits.parse({ currency: 'USDT', singleBetCap: null }),
     ).toStrictEqual({ currency: 'USDT', singleBetCap: null })
+    expect(
+      UpdateLimits.parse({
+        currency: 'USDT',
+        dailyDepositCap: '100.00',
+        dailyWithdrawCap: '50.00',
+      }),
+    ).toStrictEqual({
+      currency: 'USDT',
+      dailyDepositCap: '100.00',
+      dailyWithdrawCap: '50.00',
+    })
   })
 
   it('creates public risk rejection errors', () => {
@@ -38,6 +49,12 @@ describe('risk helpers', () => {
     expect(error.statusCode).toBe(403)
     expect(error.code).toBe('self_excluded')
     expect(error.message).toBe('Betting is blocked')
+    expect(riskRejected('daily_deposit_cap', 'Deposit limit').code).toBe(
+      'daily_deposit_cap',
+    )
+    expect(riskRejected('daily_withdraw_cap', 'Withdrawal limit').code).toBe(
+      'daily_withdraw_cap',
+    )
   })
 })
 

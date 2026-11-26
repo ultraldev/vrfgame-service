@@ -77,7 +77,7 @@ describe('payment route guards', () => {
       }),
       app.inject({
         method: 'GET',
-        url: '/api/v1/wallet/crypto/withdrawals/fee?currency=USDT&amount=10.00',
+        url: '/api/v1/wallet/crypto/withdrawals/quote?currency=USDT&amount=10.00',
       }),
       app.inject({
         body: {

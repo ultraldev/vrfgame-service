@@ -126,10 +126,16 @@ describe('plinko and wheel routes', () => {
 
     const responses = await Promise.all([
       app.inject({ method: 'GET', url: '/api/v1/games/plinko/seeds/active' }),
-      app.inject({ method: 'POST', url: '/api/v1/games/plinko/seeds/rotate' }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/games/plinko/seeds/rotations',
+      }),
       app.inject({ method: 'GET', url: '/api/v1/games/plinko/bets' }),
       app.inject({ method: 'GET', url: '/api/v1/games/wheel/seeds/active' }),
-      app.inject({ method: 'POST', url: '/api/v1/games/wheel/seeds/rotate' }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/games/wheel/seeds/rotations',
+      }),
       app.inject({ method: 'GET', url: '/api/v1/games/wheel/bets' }),
     ])
 

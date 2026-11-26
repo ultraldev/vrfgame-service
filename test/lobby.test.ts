@@ -1,14 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { formatAmount } from '@/lib/money'
-import {
-  games,
-  gift,
-  multiplier,
-  ordered,
-  outcome,
-  rtp,
-} from '@/modules/lobby/util'
+import { games, multiplier, ordered, outcome, rtp } from '@/modules/lobby/util'
 
 describe('lobby helpers', () => {
   it('formats minor-unit amounts', () => {
@@ -47,8 +40,7 @@ describe('lobby helpers', () => {
     ).toBe(17_500)
   })
 
-  it('computes gift capacity and outcomes', () => {
-    expect(gift(100, 500)).toBe(5)
+  it('computes raffle outcomes', () => {
     expect(
       outcome({
         myShares: 0,

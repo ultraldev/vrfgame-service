@@ -1,6 +1,9 @@
 import { build } from '@test/helper'
 import { describe, expect, it, vi } from 'vitest'
 
+import { createAuth } from '@/lib/auth'
+import { loadConfig } from '@/lib/config'
+
 function session(user: Record<string, unknown> = {}) {
   const now = new Date()
   return {
@@ -132,6 +135,41 @@ describe('auth', () => {
     expect(allowed.statusCode).toBe(200)
   })
 
+  it('configures email verification and password reset delivery', async () => {
+    const app = await build()
+
+    expect(
+      app.auth.instance.options.emailVerification?.sendVerificationEmail,
+    ).toBeTypeOf('function')
+    expect(
+      app.auth.instance.options.emailAndPassword?.sendResetPassword,
+    ).toBeTypeOf('function')
+    expect(
+      app.auth.instance.options.emailAndPassword?.revokeSessionsOnPasswordReset,
+    ).toBeTruthy()
+  })
+
+  it('blocks Better Auth hard-delete endpoints', async () => {
+    const app = await build()
+
+    const responses = await Promise.all([
+      app.inject({ method: 'POST', url: '/api/v1/auth/delete-user' }),
+      app.inject({ method: 'POST', url: '/api/v1/auth/admin/remove-user' }),
+      app.inject({ method: 'GET', url: '/api/v1/auth/delete-user/callback' }),
+      app.inject({ method: 'POST', url: '/api/v1/auth/admin/set-role' }),
+      app.inject({ method: 'POST', url: '/api/v1/auth/admin/ban-user' }),
+      app.inject({ method: 'POST', url: '/api/v1/auth/admin/update-user' }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/admin/impersonate-user',
+      }),
+    ])
+
+    expect(responses.map((response) => response.statusCode)).toStrictEqual([
+      404, 404, 404, 404, 404, 404, 404,
+    ])
+  })
+
   it('rejects banned users', async () => {
     const app = await build((instance) => {
       instance.get(
@@ -177,5 +215,60 @@ describe('auth', () => {
     expect(response.json()).toMatchObject({
       code: 'virtual_account_expired',
     })
+  })
+})
+
+describe('auth providers', () => {
+  it('omits optional providers when their configuration is absent', async () => {
+    const app = await build()
+    const config = loadConfig({
+      BETTER_AUTH_SECRET: 'test-secret',
+      BETTER_AUTH_URL: 'http://localhost:8000',
+      DATABASE_URL: 'postgresql://localhost/vrfgame',
+      REDIS_URL: 'redis://localhost:6379',
+      TRUSTED_ORIGINS: 'http://localhost:3000',
+    })
+    const auth = createAuth(app.db, config)
+    const pluginIds = auth.options.plugins?.map((plugin) => plugin.id)
+
+    expect(pluginIds).not.toContain('telegram')
+    expect(auth.options.socialProviders?.google).toBeUndefined()
+  })
+
+  it('registers Google, Telegram, Passkey and SIWE', async () => {
+    const app = await build()
+    const config = loadConfig({
+      BETTER_AUTH_SECRET: 'test-secret',
+      BETTER_AUTH_URL: 'http://localhost:8000',
+      DATABASE_URL: 'postgresql://localhost/vrfgame',
+      GOOGLE_CLIENT_ID: 'google-client-id',
+      GOOGLE_CLIENT_SECRET: 'google-client-secret',
+      REDIS_URL: 'redis://localhost:6379',
+      SIWE_DOMAIN: 'localhost',
+      TELEGRAM_BOT_TOKEN: 'telegram-bot-token',
+      TELEGRAM_BOT_USERNAME: 'telegram_bot',
+      TELEGRAM_OIDC_CLIENT_ID: 'telegram-client-id',
+      TELEGRAM_OIDC_CLIENT_SECRET: 'telegram-client-secret',
+      TRUSTED_ORIGINS: 'http://localhost:3000',
+    })
+    const auth = createAuth(app.db, config)
+    const pluginIds = auth.options.plugins?.map((plugin) => plugin.id)
+
+    expect(pluginIds).toStrictEqual(
+      expect.arrayContaining([
+        'admin',
+        'passkey',
+        'siwe',
+        'siwe-link',
+        'telegram',
+      ]),
+    )
+    expect(auth.options.socialProviders?.google).toMatchObject({
+      clientId: 'google-client-id',
+      clientSecret: 'google-client-secret',
+    })
+    expect(
+      auth.options.account?.accountLinking?.trustedProviders,
+    ).toStrictEqual(['telegram-oidc'])
   })
 })

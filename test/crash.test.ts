@@ -100,12 +100,12 @@ describe('crash routes', () => {
         url: '/api/v1/games/crash/bets',
       }),
       app.inject({
-        method: 'POST',
-        url: '/api/v1/games/crash/bets/cancel',
+        method: 'DELETE',
+        url: '/api/v1/games/crash/bets/active',
       }),
       app.inject({
         method: 'POST',
-        url: `/api/v1/games/crash/bets/${betId}/cashout`,
+        url: `/api/v1/games/crash/bets/${betId}/cashouts`,
       }),
       app.inject({ method: 'GET', url: '/api/v1/games/crash/bets' }),
     ])
@@ -119,7 +119,7 @@ describe('crash routes', () => {
     const app = await build()
     const response = await app.inject({
       method: 'GET',
-      url: '/api/v1/games/crash/rounds/recent?limit=101',
+      url: '/api/v1/games/crash/rounds?limit=101',
     })
     expect(response.statusCode).toBe(400)
   })
